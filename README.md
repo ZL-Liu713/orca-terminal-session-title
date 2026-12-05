@@ -1,0 +1,86 @@
+# Terminal Session Title for Orca
+
+![Terminal Session Title](./assets/cover.png)
+
+Automatically keeps [Orca](https://www.onorca.dev) terminal tab and pane titles synced with the active AI agent session name — replacing generic labels like `Terminal 2` with your real conversation title across **Antigravity (`agy`)**, **Codex**, **Claude Code**, **Trae**, and all other Orca-supported coding agents.
+
+自动将 Orca 终端 Tab / 分屏 Pane 标题与当前 AI Agent 会话名称保持实时同步（支持 `/resume` 切换会话与 `/rename` 改名，自动保护你手动命名的标签页）。
+
+---
+
+## Features
+
+- **Multi-agent coverage**:
+  - **Antigravity (`agy`)**: Reads AI-generated & `/rename` titles from `annotations/*.pbtxt` and `conversation_summaries.db`, and tracks live `/resume` switches from each PTY's CLI log stream.
+  - **Codex (`codex`)**: Reads `thread_name` from both Orca-managed `codex-accounts/*/home/session_index.jsonl` and `~/.codex/session_index.jsonl` (falling back to `state_5.sqlite`).
+  - **Claude Code (`claude`)**: Reads `custom-title` / `summary` from `~/.claude/projects/*/<sessionId>.jsonl` and `sessions-index.json`.
+  - **Trae (`trae`)**: Reads `thread_name` from `~/.trae/cli/session_index.jsonl` and `state_5.sqlite`.
+  - **All other Orca agents** (OpenCode, Cursor, Gemini, Qwen Code, Kimi, Copilot, Droid, Grok, Devin, Pi, Kiro, etc.): Automatically resolved via Orca's `agent.listSessions` (`history:read`).
+- **Real-time `/resume` & `/rename` sync (macOS & Linux)**:
+  - Watches local session & title files (`fs.watch`) and binds each Orca PTY process directly to its open session handle — updating tab titles within ~1–2s even without sending a new prompt.
+  - Strictly scoped to descendants of Orca's PTY host so detached background daemons (e.g. external `tmux` sessions) never interfere with your Orca tabs.
+  - On **Windows**, gracefully falls back to Orca's native `agent.status.changed` and `workspace.changed` events.
+- **Preserves manually renamed tabs**:
+  - Tracks auto-applied titles across `tabId`, `ptyId`, and terminal handle in plugin storage. Any tab you rename by hand is never overwritten.
+- **Split-pane aware**:
+  - Single-pane tabs call `orca terminal rename`; split tabs update individual pane titles via `orca terminal set-pane-title` (configurable in Settings).
+
+---
+
+## Install
+
+### Via Orca CLI
+
+```bash
+orca plugin install ZL-Liu713/orca-terminal-session-title
+```
+
+Because this plugin runs a local `trusted-worker`, Orca will print the exact permission manifest and an approval fingerprint on first install; confirm and re-run with `--approve <fingerprint>`.
+
+### Via Orca Desktop
+
+Open **Settings → Plugins**, install `ZL-Liu713/orca-terminal-session-title`, review permissions, and approve.
+
+---
+
+## Settings
+
+Configure under **Settings → Plugins → Terminal Session Title**:
+
+| Setting | Default | Description |
+| :--- | :--- | :--- |
+| `enabled` | `true` | Enable or pause automatic terminal title sync. |
+| `maxLength` | `32` | Maximum characters for synced titles (`8`–`120`, Unicode-safe truncation). |
+| `respectManualTitle` | `true` | Never overwrite tabs/panes you renamed manually. |
+| `splitPaneMode` | `pane-only` | In split tabs, update only the pane title (`pane-only`) or both pane and tab (`tab-and-pane`). |
+| `showStatusBarItem` | `false` | Show an optional status bar button to trigger manual sync (`Sync Terminal Titles from Agent Sessions`). |
+
+You can also trigger a full sync at any time from the Command Palette via **Sync Terminal Titles from Agent Sessions**.
+
+---
+
+## Permissions Explained
+
+This plugin declares `execution: "trusted-worker"` and requests only the minimal capabilities required:
+
+- `agent:read`: Subscribe to `agent.status.changed` and read active agents per workspace.
+- `workspace:read`: Subscribe to `workspace.changed` and read workspace/terminal context.
+- `history:read`: Fallback session title lookup for all Orca-supported agents (titles/metadata only, never conversation contents).
+- `storage:own`: Persist previously auto-applied titles so manually renamed tabs stay protected across restarts.
+- `settings:own`: Read and apply your plugin settings.
+
+No network requests are made. All processing stays 100% local on your machine.
+
+---
+
+## Development
+
+```bash
+orca plugin validate . --json
+orca plugin test . --json
+orca plugin check . --json
+```
+
+## License
+
+[MIT](./LICENSE)

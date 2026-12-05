@@ -1,0 +1,94 @@
+{
+  "manifestVersion": 2,
+  "id": "terminal-session-title",
+  "name": "Terminal Session Title",
+  "version": "1.0.0",
+  "description": "Automatically keeps Orca terminal tab and pane titles synced with the active AI agent session name across Antigravity, Codex, Claude Code, Trae, and all other Orca-supported agents — including live /resume and /rename updates.",
+  "author": {
+    "name": "ZL-Liu713",
+    "url": "https://github.com/ZL-Liu713"
+  },
+  "repository": "https://github.com/ZL-Liu713/orca-terminal-session-title",
+  "homepage": "https://github.com/ZL-Liu713/orca-terminal-session-title#readme",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Terminal Session Title plugin showing Orca terminal tabs automatically synced from generic Terminal 2 labels to active AI agent session names"
+  },
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "agent:read" },
+    { "kind": "workspace:read" },
+    { "kind": "history:read" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ],
+  "contributes": {
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.changed" }
+    ],
+    "commands": [
+      {
+        "id": "syncNow",
+        "title": "Sync Terminal Titles from Agent Sessions"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "sync",
+        "text": "Title Sync",
+        "icon": "terminal",
+        "tooltip": "Terminal Session Title: click to sync all agent terminal titles now",
+        "command": "syncNow"
+      }
+    ],
+    "settings": [
+      {
+        "key": "enabled",
+        "title": "Auto-sync terminal titles",
+        "description": "Automatically rename Orca terminal tabs and panes to match the active AI agent session name.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "maxLength",
+        "title": "Maximum title length",
+        "description": "Truncate synced session titles longer than this many characters.",
+        "type": "integer",
+        "default": 32,
+        "minimum": 8,
+        "maximum": 120
+      },
+      {
+        "key": "respectManualTitle",
+        "title": "Preserve manually renamed tabs",
+        "description": "Do not overwrite terminal tabs or panes that you manually renamed to a custom title.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "splitPaneMode",
+        "title": "Split pane title behavior",
+        "description": "When a tab contains multiple split panes, choose whether to update only the individual pane title or both the pane and tab titles.",
+        "type": "string",
+        "default": "pane-only",
+        "enum": ["pane-only", "tab-and-pane"],
+        "enumLabels": ["Pane title only", "Both pane and tab titles"]
+      },
+      {
+        "key": "showStatusBarItem",
+        "title": "Show status bar button",
+        "description": "Show a compact button in Orca's status bar to manually trigger terminal title sync.",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  }
+}
