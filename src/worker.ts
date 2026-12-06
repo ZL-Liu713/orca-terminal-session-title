@@ -4,6 +4,9 @@ import { join } from 'node:path'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   createLiveSessionDiscoverer,
+  resolveAgySessionFromLogs,
+  scanRecentAgyCliLogs,
+  type AgyCliLogSnapshot,
   type LiveSessionBinding,
   type LiveSessionDiscoverer
 } from './live-sessions'
@@ -15,11 +18,13 @@ import {
   type OrcaTerminalRecord
 } from './orca-cli'
 import {
+  extractCodexTerminalOscTitle,
   lookupLocalSessionTitle,
   sanitizeTitle,
   shouldUpdateTitle,
   type LocalLookupOptions,
-  type ResolvedSessionTitle
+  type ResolvedSessionTitle,
+  type ShouldUpdateTitleOptions
 } from './title-resolver'
 
 const AUTO_TITLES_STORAGE_KEY = 'autoTitles.v1'
@@ -38,6 +43,8 @@ export type SyncSettings = {
 export type WorkerDependencies = {
   cli?: OrcaCliClient
   liveDiscoverer?: LiveSessionDiscoverer
+  scanAgyLogs?: () => AgyCliLogSnapshot[]
+  platform?: NodeJS.Platform
   lookupLocal?: (
     agent: string | null | undefined,
     sessionId: string | null | undefined
@@ -179,6 +186,9 @@ function collectWatchDirs(options?: LocalLookupOptions): string[] {
 export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencies = {}) {
   const cli = deps.cli ?? createOrcaCliClient()
   const liveDiscoverer = deps.liveDiscoverer ?? createLiveSessionDiscoverer()
+  const scanAgyLogs = deps.scanAgyLogs ?? (() => scanRecentAgyCliLogs(deps.lookupOptions?.antigravityAppDataDir))
+  const platform = deps.platform ?? process.platform
+  const isPosixLiveDiscovery = platform === 'darwin' || platform === 'linux'
   const lookupLocal =
     deps.lookupLocal ??
     ((agent: string | null | undefined, sessionId: string | null | undefined) =>
@@ -345,9 +355,61 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
     )
   }
 
+  async function collectKnownSessionTitles(
+    workspaceId: string | null,
+    maxLength: number
+  ): Promise<Set<string>> {
+    const known = new Set<string>()
+    try {
+      const params = workspaceId ? { workspaceId, limit: 100 } : { limit: 100 }
+      const { sessions } = await orca.host.call('agent.listSessions', params)
+      for (const s of sessions) {
+        if (!s.title) continue
+        const raw = s.title.trim()
+        if (raw) known.add(raw)
+        const clean = sanitizeTitle(raw, maxLength)
+        if (clean) known.add(clean)
+      }
+    } catch {
+      // Ignore if history:read is unavailable
+    }
+    return known
+  }
+
+  async function canAutoUpdateTitle(
+    currentTitle: string | null | undefined,
+    lastAutoTitle: string | null | undefined,
+    nextTitle: string,
+    respectManualTitle: boolean,
+    workspaceId: string | null,
+    maxLength: number
+  ): Promise<boolean> {
+    if (shouldUpdateTitle(currentTitle, lastAutoTitle, nextTitle, respectManualTitle)) {
+      return true
+    }
+    const current = currentTitle?.trim() ?? ''
+    if (!current || current === nextTitle || !respectManualTitle) {
+      return false
+    }
+    // Check if the existing tab title matches a known session title (e.g. Orca's native initial title before /rename or /resume)
+    const knownSessionTitles = await collectKnownSessionTitles(workspaceId, maxLength)
+    const opts: ShouldUpdateTitleOptions = { knownSessionTitles }
+    if (shouldUpdateTitle(currentTitle, lastAutoTitle, nextTitle, respectManualTitle, opts)) {
+      return true
+    }
+    // Also recognize Codex's native "<thread title> | <folder>" OSC format if it was cached as the tab title
+    const strippedCodex = extractCodexTerminalOscTitle(current, maxLength)
+    if (strippedCodex && (strippedCodex === nextTitle || knownSessionTitles.has(strippedCodex))) {
+      return true
+    }
+    return false
+  }
+
   async function syncSingleTarget(
     target: SyncTarget,
-    preloadedBindings?: readonly LiveSessionBinding[]
+    preloadedBindings?: readonly LiveSessionBinding[],
+    preloadedAgyLogs?: readonly AgyCliLogSnapshot[],
+    claimedAgyLogs?: Set<string>
   ): Promise<SyncOutcome> {
     if (disposed) return { status: 'skipped', reason: 'disposed', authoritative: true }
 
@@ -381,6 +443,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
 
       let agent = target.agent ?? terminal.agentIdentity ?? null
       let sessionId = target.sessionId ?? null
+      let hasOsLiveBinding = Boolean(target.forceLiveSession)
 
       // Prefer live OS-level session binding when available (reflects live /resume even before any prompt is sent)
       if (!target.forceLiveSession) {
@@ -389,6 +452,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
         if (live) {
           agent = live.agent
           sessionId = live.sessionId
+          hasOsLiveBinding = true
         }
       }
 
@@ -402,12 +466,37 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
         sessionId = sessionId ?? hostInfo.sessionId
       }
 
-      const resolved = await resolveSessionTitle(
-        agent,
-        sessionId,
-        target.workspaceId ?? terminal.worktreeId ?? null,
-        settings.maxLength
-      )
+      // Windows / non-lsof live /resume tracking for Antigravity via interactive cli-*.log stream history
+      const normalizedAgent = (agent ?? '').toLowerCase()
+      if (!hasOsLiveBinding && normalizedAgent === 'antigravity' && sessionId) {
+        const logs = preloadedAgyLogs ?? scanAgyLogs()
+        const liveSessionId = resolveAgySessionFromLogs(sessionId, logs, claimedAgyLogs)
+        if (liveSessionId) {
+          sessionId = liveSessionId
+        }
+      }
+
+      let resolved: ResolvedSessionTitle | null = null
+      // Windows / non-lsof live /resume & /rename tracking for Codex via its real-time OSC terminal title
+      if (!hasOsLiveBinding && normalizedAgent === 'codex') {
+        const codexOscTitle = extractCodexTerminalOscTitle(terminal.title, settings.maxLength)
+        if (codexOscTitle) {
+          resolved = {
+            title: codexOscTitle,
+            authoritative: true,
+            source: 'codex:osc-title'
+          }
+        }
+      }
+
+      if (!resolved) {
+        resolved = await resolveSessionTitle(
+          agent,
+          sessionId,
+          target.workspaceId ?? terminal.worktreeId ?? null,
+          settings.maxLength
+        )
+      }
       if (!resolved) {
         return { status: 'skipped', reason: 'title-not-ready', authoritative: false }
       }
@@ -422,11 +511,21 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
       const currentPaneTitle = terminal.paneTitle ?? layout?.paneTitle ?? null
       const lastAutoTab = findMatchingAutoTitle(store, tabKeys, currentTabTitle)
       const lastAutoPane = findMatchingAutoTitle(store, paneKeys, currentPaneTitle)
+      const effectiveWorkspaceId = target.workspaceId ?? terminal.worktreeId ?? null
 
       let updatedAny = false
 
       if (!isSplit) {
-        if (shouldUpdateTitle(currentTabTitle, lastAutoTab, resolved.title, settings.respectManualTitle)) {
+        if (
+          await canAutoUpdateTitle(
+            currentTabTitle,
+            lastAutoTab,
+            resolved.title,
+            settings.respectManualTitle,
+            effectiveWorkspaceId,
+            settings.maxLength
+          )
+        ) {
           await cli.renameTab(terminal.handle, resolved.title)
           await saveAutoTitles(tabKeys, resolved.title)
           orca.log(`renamed tab ${terminal.tabId} (${agent ?? 'agent'}) -> "${resolved.title}" [${resolved.source}]`)
@@ -436,7 +535,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
           await saveAutoTitles(tabKeys, resolved.title)
         }
       } else {
-        if (shouldUpdateTitle(currentPaneTitle, lastAutoPane, resolved.title, settings.respectManualTitle)) {
+        if (
+          await canAutoUpdateTitle(
+            currentPaneTitle,
+            lastAutoPane,
+            resolved.title,
+            settings.respectManualTitle,
+            effectiveWorkspaceId,
+            settings.maxLength
+          )
+        ) {
           await cli.setPaneTitle(terminal.handle, resolved.title)
           await saveAutoTitles(paneKeys, resolved.title)
           orca.log(`renamed pane ${terminal.leafId} (${agent ?? 'agent'}) -> "${resolved.title}" [${resolved.source}]`)
@@ -446,7 +554,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
         }
         if (
           settings.splitPaneMode === 'tab-and-pane' &&
-          shouldUpdateTitle(currentTabTitle, lastAutoTab, resolved.title, settings.respectManualTitle)
+          (await canAutoUpdateTitle(
+            currentTabTitle,
+            lastAutoTab,
+            resolved.title,
+            settings.respectManualTitle,
+            effectiveWorkspaceId,
+            settings.maxLength
+          ))
         ) {
           await cli.renameTab(terminal.handle, resolved.title)
           await saveAutoTitles(tabKeys, resolved.title)
@@ -562,8 +677,23 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
     if (watchDebounceTimer) return
     watchDebounceTimer = setTimeout(() => {
       watchDebounceTimer = null
-      void syncLiveBindings(false)
+      if (isPosixLiveDiscovery) {
+        void syncLiveBindings(false)
+      } else {
+        void runNonPosixLiveSync()
+      }
     }, 350)
+  }
+
+  let nonPosixSyncRunning = false
+  async function runNonPosixLiveSync(): Promise<void> {
+    if (disposed || nonPosixSyncRunning) return
+    nonPosixSyncRunning = true
+    try {
+      await syncAllWorkspaces()
+    } finally {
+      nonPosixSyncRunning = false
+    }
   }
 
   function startFileWatchers(): void {
@@ -585,7 +715,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
 
   async function syncWorkspace(
     workspaceId: string,
-    preloadedBindings?: readonly LiveSessionBinding[]
+    preloadedBindings?: readonly LiveSessionBinding[],
+    preloadedAgyLogs?: readonly AgyCliLogSnapshot[],
+    claimedAgyLogs?: Set<string>
   ): Promise<{ updated: number; checked: number }> {
     if (disposed) return { updated: 0, checked: 0 }
     const settings = await readSettings(orca)
@@ -595,6 +727,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
     let checked = 0
     try {
       const bindings = preloadedBindings ?? (await liveDiscoverer.discover())
+      const agyLogs = preloadedAgyLogs ?? (isPosixLiveDiscovery ? undefined : scanAgyLogs())
+      const claimed = claimedAgyLogs ?? new Set<string>()
       const params = orca.api.minor >= 10 ? { workspaceId } : undefined
       const { agents } = await orca.host.call('agents.list', params)
       for (const item of agents) {
@@ -607,7 +741,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
             agent: item.agent,
             sessionId: item.sessionId ?? null
           },
-          bindings
+          bindings,
+          agyLogs,
+          claimed
         )
         if (res.status === 'updated') updated += 1
       }
@@ -623,20 +759,22 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
     if (!settings.enabled) return { updated: 0, checked: 0, workspaces: 0 }
 
     cli.invalidateCache()
-    // 1. Sync all live OS-bound agent terminals first (handles /resume & /rename immediately)
-    const liveRes = await syncLiveBindings(true)
+    // 1. Sync all live OS-bound agent terminals first (handles /resume & /rename immediately on macOS/Linux)
+    const liveRes = isPosixLiveDiscovery ? await syncLiveBindings(true) : { updated: 0, checked: 0 }
     let updated = liveRes.updated
     let checked = liveRes.checked
     let workspacesCount = 0
 
-    // 2. Also sweep all workspaces via Orca host API (covers other agents without OS lock files)
+    // 2. Sweep all workspaces via Orca host API (and on Windows, resolve live /resume from AGY logs & Codex OSC titles)
     try {
-      const bindings = await liveDiscoverer.discover()
+      const bindings = isPosixLiveDiscovery ? await liveDiscoverer.discover() : []
+      const agyLogs = isPosixLiveDiscovery ? undefined : scanAgyLogs()
+      const claimedAgyLogs = new Set<string>()
       const { workspaces } = await orca.host.call('workspace.list', { includeStatus: true })
       const targets = workspaces.filter((w) => (w.status?.terminalCount ?? 1) > 0)
       for (const ws of targets) {
         workspacesCount += 1
-        const res = await syncWorkspace(ws.id, bindings)
+        const res = await syncWorkspace(ws.id, bindings, agyLogs, claimedAgyLogs)
         updated += res.updated
         checked += res.checked
       }
@@ -699,7 +837,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
   let pollTimer: ReturnType<typeof setInterval> | null = null
   if (pollIntervalMs > 0) {
     pollTimer = setInterval(() => {
-      void syncLiveBindings(false)
+      if (isPosixLiveDiscovery) {
+        void syncLiveBindings(false)
+      } else {
+        void runNonPosixLiveSync()
+      }
     }, pollIntervalMs)
   }
 

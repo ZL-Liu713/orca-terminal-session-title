@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
-import { closeSync, fstatSync, openSync, readSync, statSync } from 'node:fs'
-import { basename } from 'node:path'
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
@@ -160,8 +161,59 @@ export function parseLsofFilesByPid(stdout: string): Map<number, LsofOpenFile[]>
   return byPid
 }
 
-const AGY_STREAMING_RE = /Streaming conversation ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+const AGY_STREAMING_RE =
+  /(?:Streaming conversation|Starting conversation update stream for)\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
 const AGY_STOPPING_RE = /Stopping conversation stream/i
+const AGY_PRINT_MODE_RE = /Print mode: starting/i
+
+export type AgyLogHistory = {
+  allSessionIds: string[]
+  latestSessionId: string | null
+  stopped: boolean
+  isPrintMode: boolean
+}
+
+/**
+ * Extracts all streamed conversation UUIDs (in chronological order, deduplicated) and
+ * the currently active conversation ID from an AGY CLI log tail.
+ */
+export function parseAgyConversationHistoryFromLog(logTail: string): AgyLogHistory {
+  const lines = logTail.split(/\r?\n/)
+  const seen = new Set<string>()
+  const ordered: string[] = []
+  let latestSessionId: string | null = null
+  let stopped = false
+  let isPrintMode = false
+
+  for (const line of lines) {
+    if (!line) continue
+    if (AGY_PRINT_MODE_RE.test(line)) {
+      isPrintMode = true
+    }
+    const streamMatch = AGY_STREAMING_RE.exec(line)
+    if (streamMatch) {
+      const id = streamMatch[1]
+      if (!seen.has(id)) {
+        seen.add(id)
+        ordered.push(id)
+      }
+      latestSessionId = id
+      stopped = false
+      continue
+    }
+    if (AGY_STOPPING_RE.test(line)) {
+      latestSessionId = null
+      stopped = true
+    }
+  }
+
+  return {
+    allSessionIds: ordered,
+    latestSessionId,
+    stopped,
+    isPrintMode
+  }
+}
 
 /**
  * Extracts the latest actively streamed conversation ID from an AGY CLI log tail.
@@ -170,23 +222,87 @@ const AGY_STOPPING_RE = /Stopping conversation stream/i
 export function parseAgyActiveConversationFromLog(
   logTail: string
 ): { sessionId: string | null; stopped: boolean } {
-  const lines = logTail.split(/\r?\n/)
-  let sawStop = false
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]
-    if (!line) continue
-    const streamMatch = AGY_STREAMING_RE.exec(line)
-    if (streamMatch) {
-      if (sawStop) {
-        return { sessionId: null, stopped: true }
-      }
-      return { sessionId: streamMatch[1], stopped: false }
-    }
-    if (AGY_STOPPING_RE.test(line)) {
-      sawStop = true
+  const history = parseAgyConversationHistoryFromLog(logTail)
+  return { sessionId: history.latestSessionId, stopped: history.stopped }
+}
+
+export type AgyCliLogSnapshot = {
+  logPath: string
+  mtimeMs: number
+  allSessionIds: string[]
+  latestSessionId: string | null
+  stopped: boolean
+}
+
+/**
+ * Scans recent interactive AGY CLI log files (used on Windows where lsof is unavailable)
+ * to track live /resume conversation switches per AGY process.
+ */
+export function scanRecentAgyCliLogs(
+  antigravityAppDataDir?: string,
+  maxAgeMs = 12 * 60 * 60 * 1000,
+  maxFiles = 20
+): AgyCliLogSnapshot[] {
+  const baseDir =
+    antigravityAppDataDir ?? process.env.ANTIGRAVITY_APP_DATA_DIR ?? join(homedir(), '.gemini', 'antigravity-cli')
+  const logDir = join(baseDir, 'log')
+  if (!existsSync(logDir)) return []
+
+  const now = Date.now()
+  let candidates: Array<{ logPath: string; mtimeMs: number }> = []
+  try {
+    candidates = readdirSync(logDir)
+      .filter((name) => /^cli-[^/\\]+\.log$/i.test(name))
+      .map((name) => {
+        const logPath = join(logDir, name)
+        return { logPath, mtimeMs: safeMtimeMs(logPath) }
+      })
+      .filter((entry) => entry.mtimeMs > 0 && now - entry.mtimeMs <= maxAgeMs)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+      .slice(0, maxFiles)
+  } catch {
+    return []
+  }
+
+  const snapshots: AgyCliLogSnapshot[] = []
+  for (const entry of candidates) {
+    const tail = readTailUtf8(entry.logPath, 512 * 1024)
+    if (!tail) continue
+    const parsed = parseAgyConversationHistoryFromLog(tail)
+    if (parsed.isPrintMode || parsed.allSessionIds.length === 0) continue
+    snapshots.push({
+      logPath: entry.logPath,
+      mtimeMs: entry.mtimeMs,
+      allSessionIds: parsed.allSessionIds,
+      latestSessionId: parsed.latestSessionId,
+      stopped: parsed.stopped
+    })
+  }
+  return snapshots
+}
+
+/**
+ * Resolves the live session ID for an Antigravity terminal on platforms without lsof (Windows):
+ * matches the terminal's last host-reported sessionId against recent AGY CLI log histories
+ * and returns that log's latest actively streamed conversation ID.
+ */
+export function resolveAgySessionFromLogs(
+  hostSessionId: string | null | undefined,
+  logSnapshots: readonly AgyCliLogSnapshot[],
+  claimedLogPaths?: Set<string>
+): string | null {
+  if (!hostSessionId || logSnapshots.length === 0) return null
+  const target = hostSessionId.toLowerCase()
+
+  // Prefer the most recently modified interactive log whose stream history includes hostSessionId
+  for (const snap of logSnapshots) {
+    if (claimedLogPaths?.has(snap.logPath)) continue
+    if (snap.allSessionIds.some((id) => id.toLowerCase() === target)) {
+      claimedLogPaths?.add(snap.logPath)
+      return snap.latestSessionId
     }
   }
-  return { sessionId: null, stopped: sawStop }
+  return null
 }
 
 function readTailUtf8(filePath: string, maxBytes = 256 * 1024): string | null {

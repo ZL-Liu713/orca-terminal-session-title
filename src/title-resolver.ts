@@ -117,11 +117,34 @@ export function isDefaultTerminalTitle(title: string | null | undefined): boolea
   return false
 }
 
+export type ShouldUpdateTitleOptions = {
+  /** Known agent session titles (e.g. earlier session titles or prompt previews before /rename or /resume). */
+  knownSessionTitles?: ReadonlySet<string>
+}
+
+/**
+ * Extracts the active thread title from Codex's live OSC terminal title format ("<thread title> | <folder>").
+ */
+export function extractCodexTerminalOscTitle(
+  rawTerminalTitle: string | null | undefined,
+  maxLength = 32
+): string | null {
+  if (!rawTerminalTitle || typeof rawTerminalTitle !== 'string') return null
+  const trimmed = rawTerminalTitle.trim()
+  if (!trimmed || isDefaultTerminalTitle(trimmed)) return null
+  const sepIdx = trimmed.lastIndexOf(' | ')
+  if (sepIdx <= 0) return null
+  const candidate = trimmed.slice(0, sepIdx).trim()
+  if (!candidate || isDefaultTerminalTitle(candidate)) return null
+  return sanitizeTitle(candidate, maxLength)
+}
+
 export function shouldUpdateTitle(
   currentTitle: string | null | undefined,
   lastAutoTitle: string | null | undefined,
   nextTitle: string | null | undefined,
-  respectManualTitle: boolean
+  respectManualTitle: boolean,
+  options?: ShouldUpdateTitleOptions
 ): boolean {
   if (!nextTitle) return false
   const current = currentTitle?.trim() ?? ''
@@ -129,6 +152,7 @@ export function shouldUpdateTitle(
   if (!respectManualTitle) return true
   if (isDefaultTerminalTitle(current)) return true
   if (lastAutoTitle && current === lastAutoTitle.trim()) return true
+  if (options?.knownSessionTitles && options.knownSessionTitles.has(current)) return true
   return false
 }
 

@@ -6,13 +6,17 @@ import {
   extractSessionFromOpenFile,
   isOrcaManagedTerminalProcess,
   parseAgyActiveConversationFromLog,
+  parseAgyConversationHistoryFromLog,
   parseLsofFilesByPid,
   parseOrcaEnvFromPsOutput,
   parseProcessTable,
+  resolveAgySessionFromLogs,
+  type AgyCliLogSnapshot,
   type LiveSessionBinding
 } from './live-sessions'
 import { inspectTabLayout, type OrcaCliClient, type TerminalSnapshot } from './orca-cli'
 import {
+  extractCodexTerminalOscTitle,
   isDefaultTerminalTitle,
   lookupLocalSessionTitle,
   parsePbtxtTitle,
@@ -481,6 +485,265 @@ describe('worker runtime behavior', () => {
     })
     assert.equal(splitRes.status, 'updated')
     assert.deepEqual(renamedPanes, [{ handle: 'term_split', title: 'OpenCode API Debug' }])
+
+    assert.equal(testWorker.refusals.length, 0)
+    await testWorker.deactivate()
+  })
+
+  test('supports Windows live /resume and /rename via AGY cli log history, Codex OSC title, and known session titles', async () => {
+    // 1. Unit assertions for Windows helpers
+    const history = parseAgyConversationHistoryFromLog(
+      [
+        'I1206 14:38:56 server.go] Streaming conversation 11111111-2222-3333-4444-555555555555',
+        'I1206 15:10:00 server.go] Stopping conversation stream',
+        'I1206 15:10:01 server.go] Starting conversation update stream for aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+      ].join('\n')
+    )
+    assert.deepEqual(history.allSessionIds, [
+      '11111111-2222-3333-4444-555555555555',
+      'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+    ])
+    assert.equal(history.latestSessionId, 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')
+    assert.equal(history.isPrintMode, false)
+
+    assert.equal(extractCodexTerminalOscTitle('创建用户画像 | 27762', 32), '创建用户画像')
+    assert.equal(extractCodexTerminalOscTitle('powershell.exe | 27762', 32), null)
+    assert.equal(extractCodexTerminalOscTitle('Custom Tab', 32), null)
+
+    const known = new Set(['根据你对我的了解，为我创建一版用户画像'])
+    assert.equal(
+      shouldUpdateTitle('根据你对我的了解，为我创建一版用户画像', null, '用户画像', true, {
+        knownSessionTitles: known
+      }),
+      true
+    )
+    assert.equal(
+      shouldUpdateTitle('My Truly Manual Tab', null, '用户画像', true, {
+        knownSessionTitles: known
+      }),
+      false
+    )
+
+    // 2. End-to-end Windows worker simulation (liveDiscoverer returns [] like win32)
+    let agyTabTitle = '根据你对我的了解，为我创建一版用户画像'
+    let codexTabTitle = '创建用户画像 | 27762'
+    let codexOscTitle = '创建用户画像 | 27762'
+    let agyLogs: AgyCliLogSnapshot[] = [
+      {
+        logPath: 'D:\\OrcaData\\antigravity-cli\\log\\cli-20261206_154605.log',
+        mtimeMs: Date.now(),
+        allSessionIds: ['e1a78d53-b40e-475b-bbb0-048e54480795'],
+        latestSessionId: 'e1a78d53-b40e-475b-bbb0-048e54480795',
+        stopped: false
+      }
+    ]
+    const titlesBySession = new Map<string, string>([
+      ['e1a78d53-b40e-475b-bbb0-048e54480795', '用户画像'],
+      ['579bf265-3dce-4337-bf5d-1162eb5409dd', 'Agent项目环境初始化配置']
+    ])
+
+    const fakeCli: OrcaCliClient = {
+      async listTerminals(): Promise<TerminalSnapshot> {
+        return {
+          terminals: [
+            {
+              handle: 'term_agy_win',
+              ptyId: 'pty_agy_win',
+              worktreeId: 'ws::C:\\Users\\demo',
+              tabId: 'tab-agy-win',
+              leafId: 'leaf-agy-win',
+              title: agyTabTitle,
+              agentIdentity: 'antigravity'
+            },
+            {
+              handle: 'term_codex_win',
+              ptyId: 'pty_codex_win',
+              worktreeId: 'ws::C:\\Users\\demo',
+              tabId: 'tab-codex-win',
+              leafId: 'leaf-codex-win',
+              title: codexOscTitle,
+              agentIdentity: 'codex'
+            }
+          ],
+          visualLayouts: [
+            {
+              worktreeId: 'ws::C:\\Users\\demo',
+              root: {
+                type: 'group',
+                tabs: [
+                  {
+                    tabId: 'tab-agy-win',
+                    title: agyTabTitle,
+                    panes: {
+                      type: 'terminal',
+                      handle: 'term_agy_win',
+                      tabId: 'tab-agy-win',
+                      leafId: 'leaf-agy-win',
+                      title: agyTabTitle
+                    }
+                  },
+                  {
+                    tabId: 'tab-codex-win',
+                    title: codexTabTitle,
+                    panes: {
+                      type: 'terminal',
+                      handle: 'term_codex_win',
+                      tabId: 'tab-codex-win',
+                      leafId: 'leaf-codex-win',
+                      title: codexOscTitle
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      async renameTab(handle, title) {
+        if (handle === 'term_agy_win') agyTabTitle = title
+        if (handle === 'term_codex_win') codexTabTitle = title
+      },
+      async setPaneTitle() {},
+      invalidateCache() {}
+    }
+
+    const host = mockHost({
+      capabilities: ['agent:read', 'workspace:read', 'history:read', 'storage:own', 'settings:own'],
+      settings: {
+        enabled: true,
+        maxLength: 32,
+        respectManualTitle: true,
+        splitPaneMode: 'pane-only',
+        showStatusBarItem: false
+      },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws::C:\\Users\\demo',
+              kind: 'folder',
+              name: 'demo',
+              path: 'C:\\Users\\demo',
+              branch: null,
+              hostId: 'local',
+              status: {
+                state: 'active',
+                unread: false,
+                terminalCount: 2,
+                lastActivityAt: 1
+              }
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': {
+          agents: [
+            {
+              terminalId: 'term_agy_win',
+              title: null,
+              agent: 'antigravity',
+              state: 'waiting',
+              stateStartedAt: 1,
+              sessionId: 'e1a78d53-b40e-475b-bbb0-048e54480795'
+            },
+            {
+              terminalId: 'term_codex_win',
+              title: null,
+              agent: 'codex',
+              state: 'waiting',
+              stateStartedAt: 1,
+              sessionId: '01a24a30-27b3-7783-a6b5-684bf11d9350'
+            }
+          ]
+        },
+        'agent.listSessions': {
+          sessions: [
+            {
+              sessionId: 'e1a78d53-b40e-475b-bbb0-048e54480795',
+              agent: 'antigravity',
+              title: '根据你对我的了解，为我创建一版用户画像',
+              workspaceId: 'ws::C:\\Users\\demo',
+              hostId: 'local',
+              branch: '',
+              createdAt: 1,
+              updatedAt: 2,
+              messageCount: 2,
+              totalTokens: 100,
+              running: true
+            }
+          ],
+          truncated: false
+        }
+      }
+    })
+
+    let runtime: ReturnType<typeof worker.createWorkerRuntime> | null = null
+    const testWorker = await mountWorker(
+      {
+        default(orca) {
+          runtime = worker.createWorkerRuntime(orca, {
+            cli: fakeCli,
+            platform: 'win32',
+            liveDiscoverer: { async discover() { return [] } },
+            scanAgyLogs: () => agyLogs,
+            startupDelayMs: -1,
+            pollIntervalMs: 0,
+            enableFileWatchers: false,
+            retryDelaysMs: [],
+            lookupLocal: async (_agent, sessionId) => {
+              const title = sessionId ? titlesBySession.get(sessionId) : undefined
+              return title ? { title, authoritative: true, source: 'test' } : null
+            }
+          })
+        },
+        deactivate() {
+          runtime?.cleanup()
+        }
+      },
+      {
+        host,
+        events: ['agent.status.changed', 'workspace.changed'],
+        commands: ['syncNow']
+      }
+    )
+
+    assert.ok(runtime)
+    const r = runtime!
+
+    // Step 1: /rename updates Orca native initial title -> 用户画像; Codex OSC title -> 创建用户画像
+    const step1 = await r.syncAllWorkspaces()
+    assert.equal(step1.updated, 2)
+    assert.equal(agyTabTitle, '用户画像')
+    assert.equal(codexTabTitle, '创建用户画像')
+
+    // Step 2: /resume in AGY switches log stream to 579bf265-... without host agents.list changing yet
+    agyLogs = [
+      {
+        logPath: 'D:\\OrcaData\\antigravity-cli\\log\\cli-20261206_154605.log',
+        mtimeMs: Date.now() + 1000,
+        allSessionIds: [
+          'e1a78d53-b40e-475b-bbb0-048e54480795',
+          '579bf265-3dce-4337-bf5d-1162eb5409dd'
+        ],
+        latestSessionId: '579bf265-3dce-4337-bf5d-1162eb5409dd',
+        stopped: false
+      }
+    ]
+    // And /resume in Codex updates Codex's live OSC terminal title
+    codexOscTitle = '排查代理速度 | 27762'
+
+    const step2 = await r.syncAllWorkspaces()
+    assert.equal(step2.updated, 2)
+    assert.equal(agyTabTitle, 'Agent项目环境初始化配置')
+    assert.equal(codexTabTitle, '排查代理速度')
+
+    // Verify resolveAgySessionFromLogs helper deduplicates claimed logs cleanly
+    const claimed = new Set<string>()
+    assert.equal(
+      resolveAgySessionFromLogs('e1a78d53-b40e-475b-bbb0-048e54480795', agyLogs, claimed),
+      '579bf265-3dce-4337-bf5d-1162eb5409dd'
+    )
+    assert.equal(resolveAgySessionFromLogs('e1a78d53-b40e-475b-bbb0-048e54480795', agyLogs, claimed), null)
 
     assert.equal(testWorker.refusals.length, 0)
     await testWorker.deactivate()

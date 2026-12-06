@@ -16,10 +16,10 @@ Automatically keeps [Orca](https://www.onorca.dev) terminal tab and pane titles 
   - **Claude Code (`claude`)**: Reads `custom-title` / `summary` from `~/.claude/projects/*/<sessionId>.jsonl` and `sessions-index.json`.
   - **Trae (`trae`)**: Reads `thread_name` from `~/.trae/cli/session_index.jsonl` and `state_5.sqlite`.
   - **All other Orca agents** (OpenCode, Cursor, Gemini, Qwen Code, Kimi, Copilot, Droid, Grok, Devin, Pi, Kiro, etc.): Automatically resolved via Orca's `agent.listSessions` (`history:read`).
-- **Real-time `/resume` & `/rename` sync (macOS & Linux)**:
-  - Watches local session & title files (`fs.watch`) and binds each Orca PTY process directly to its open session handle — updating tab titles within ~1–2s even without sending a new prompt.
-  - Strictly scoped to descendants of Orca's PTY host so detached background daemons (e.g. external `tmux` sessions) never interfere with your Orca tabs.
-  - On **Windows**, gracefully falls back to Orca's native `agent.status.changed` and `workspace.changed` events.
+- **Real-time `/resume` & `/rename` sync (macOS, Linux & Windows)**:
+  - Watches local session & title files (`fs.watch`) and updates tab titles within ~1–2s even without sending a new prompt.
+  - On **macOS & Linux**, binds each Orca PTY process directly to its open session handle (`ps` + `lsof`) and scopes strictly to descendants of Orca's PTY host so detached background daemons (e.g. external `tmux` sessions) never interfere with your Orca tabs.
+  - On **Windows**, tracks live `/resume` switches from Antigravity's interactive `cli-*.log` stream history and Codex's live OSC terminal title, alongside Orca's native `agent.status.changed` and `workspace.changed` events.
 - **Preserves manually renamed tabs**:
   - Tracks auto-applied titles across `tabId`, `ptyId`, and terminal handle in plugin storage. Any tab you rename by hand is never overwritten.
 - **Split-pane aware**:
