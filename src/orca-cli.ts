@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { accessSync, constants } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
@@ -75,20 +75,30 @@ function isExecutable(filePath: string): boolean {
 }
 
 export function resolveOrcaBinary(): string {
+  const isWin = process.platform === 'win32'
   const isLinux = process.platform === 'linux'
+  const exeName = isWin ? 'orca.exe' : isLinux ? 'orca-ide' : 'orca'
   const candidates = [
     process.env.ORCA_CLI_COMMAND,
-    process.env.ORCA_CLI_BIN_DIR ? join(process.env.ORCA_CLI_BIN_DIR, isLinux ? 'orca-ide' : 'orca') : undefined,
-    process.env.ORCA_CLI_BIN_DIR ? join(process.env.ORCA_CLI_BIN_DIR, 'orca') : undefined,
-    ...(isLinux
-      ? ['/usr/local/bin/orca-ide', '/usr/bin/orca-ide']
-      : ['/Applications/Orca.app/Contents/Resources/bin/orca', '/usr/local/bin/orca', '/opt/homebrew/bin/orca'])
+    process.env.ORCA_CLI_BIN_DIR ? join(process.env.ORCA_CLI_BIN_DIR, exeName) : undefined,
+    process.env.ORCA_CLI_BIN_DIR ? join(process.env.ORCA_CLI_BIN_DIR, isWin ? 'orca.exe' : 'orca') : undefined,
+    ...(isWin
+      ? [
+          process.env.LOCALAPPDATA
+            ? join(process.env.LOCALAPPDATA, 'Programs', 'orca', 'resources', 'bin', 'orca.exe')
+            : undefined,
+          join(dirname(process.execPath), 'resources', 'bin', 'orca.exe'),
+          join(process.cwd(), 'resources', 'bin', 'orca.exe')
+        ]
+      : isLinux
+        ? ['/usr/local/bin/orca-ide', '/usr/bin/orca-ide']
+        : ['/Applications/Orca.app/Contents/Resources/bin/orca', '/usr/local/bin/orca', '/opt/homebrew/bin/orca'])
   ].filter((v): v is string => Boolean(v))
 
   for (const candidate of candidates) {
     if (isExecutable(candidate)) return candidate
   }
-  return isLinux ? 'orca-ide' : 'orca'
+  return isWin ? 'orca.exe' : isLinux ? 'orca-ide' : 'orca'
 }
 
 function countTerminalLeaves(node: OrcaVisualNode | undefined): { count: number; paneTitleByLeaf: Map<string, string | null> } {
@@ -173,9 +183,12 @@ export function createOrcaCliClient(binary = resolveOrcaBinary()): OrcaCliClient
   const cache = new Map<string, { expiresAt: number; snapshot: TerminalSnapshot }>()
 
   async function runJson<T>(args: string[]): Promise<T> {
+    const childEnv = { ...process.env }
+    delete childEnv.ELECTRON_RUN_AS_NODE
     const { stdout } = await execFileAsync(binary, args, {
       timeout: 8000,
-      maxBuffer: 4 * 1024 * 1024
+      maxBuffer: 4 * 1024 * 1024,
+      env: childEnv
     })
     const parsed = JSON.parse(stdout) as { ok?: boolean; result?: T; error?: { message?: string } }
     if (!parsed.ok || !parsed.result) {

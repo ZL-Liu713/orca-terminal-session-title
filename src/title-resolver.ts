@@ -111,6 +111,9 @@ export function isDefaultTerminalTitle(title: string | null | undefined): boolea
   const normalized = title.trim().toLowerCase()
   if (/^terminal(\s+\d+)?$/.test(normalized)) return true
   if (DEFAULT_SHELL_OR_AGENT_TITLES.has(normalized)) return true
+  const base = normalized.split(/[\\/]/).pop() ?? normalized
+  const baseNoExt = base.endsWith('.exe') ? base.slice(0, -4) : base
+  if (DEFAULT_SHELL_OR_AGENT_TITLES.has(base) || DEFAULT_SHELL_OR_AGENT_TITLES.has(baseNoExt)) return true
   return false
 }
 
@@ -295,6 +298,7 @@ async function lookupCodexTitle(
   const userDataCandidates = [
     orcaUserDataDir,
     process.env.ORCA_USER_DATA_PATH,
+    process.env.APPDATA ? join(process.env.APPDATA, 'orca') : undefined,
     join(home, 'Library', 'Application Support', 'orca'),
     join(home, '.config', 'orca')
   ].filter((value, index, arr): value is string => Boolean(value) && arr.indexOf(value) === index)

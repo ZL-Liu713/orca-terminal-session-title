@@ -156,6 +156,7 @@ function collectWatchDirs(options?: LocalLookupOptions): string[] {
   const userDataCandidates = [
     options?.orcaUserDataDir,
     process.env.ORCA_USER_DATA_PATH,
+    process.env.APPDATA ? join(process.env.APPDATA, 'orca') : undefined,
     join(home, 'Library', 'Application Support', 'orca'),
     join(home, '.config', 'orca')
   ].filter((v): v is string => Boolean(v))
