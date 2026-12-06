@@ -269,7 +269,7 @@ export function scanRecentAgyCliLogs(
     const tail = readTailUtf8(entry.logPath, 512 * 1024)
     if (!tail) continue
     const parsed = parseAgyConversationHistoryFromLog(tail)
-    if (parsed.isPrintMode || parsed.allSessionIds.length === 0) continue
+    if (parsed.isPrintMode) continue
     snapshots.push({
       logPath: entry.logPath,
       mtimeMs: entry.mtimeMs,
@@ -303,6 +303,27 @@ export function resolveAgySessionFromLogs(
     }
   }
   return null
+}
+
+/**
+ * Resolves the live session ID for a newly opened Antigravity terminal whose host sessionId
+ * is still null (e.g. immediately after running `/resume` before sending any prompt).
+ * Inspects ONLY the newest unclaimed interactive log so an empty fresh tab never falls back
+ * to an older closed CLI log or hijacks another terminal's session.
+ */
+export function resolveUnclaimedAgySessionFromLogs(
+  logSnapshots: readonly AgyCliLogSnapshot[],
+  claimedLogPaths: Set<string>,
+  claimedSessionIds: ReadonlySet<string>,
+  unclaimedAgyTerminalCount = 1
+): string | null {
+  if (unclaimedAgyTerminalCount !== 1 || logSnapshots.length === 0) return null
+  const newestUnclaimed = logSnapshots.find((snap) => !claimedLogPaths.has(snap.logPath))
+  if (!newestUnclaimed) return null
+  if (newestUnclaimed.stopped || !newestUnclaimed.latestSessionId) return null
+  if (claimedSessionIds.has(newestUnclaimed.latestSessionId.toLowerCase())) return null
+  claimedLogPaths.add(newestUnclaimed.logPath)
+  return newestUnclaimed.latestSessionId
 }
 
 function readTailUtf8(filePath: string, maxBytes = 256 * 1024): string | null {

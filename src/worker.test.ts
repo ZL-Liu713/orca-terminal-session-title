@@ -11,6 +11,7 @@ import {
   parseOrcaEnvFromPsOutput,
   parseProcessTable,
   resolveAgySessionFromLogs,
+  resolveUnclaimedAgySessionFromLogs,
   type AgyCliLogSnapshot,
   type LiveSessionBinding
 } from './live-sessions'
@@ -744,6 +745,243 @@ describe('worker runtime behavior', () => {
       '579bf265-3dce-4337-bf5d-1162eb5409dd'
     )
     assert.equal(resolveAgySessionFromLogs('e1a78d53-b40e-475b-bbb0-048e54480795', agyLogs, claimed), null)
+
+    assert.equal(testWorker.refusals.length, 0)
+    await testWorker.deactivate()
+  })
+
+  test('never hijacks another terminal running session for a newly opened tab, and binds unclaimed /resume immediately', async () => {
+    let tab1Title = '用户画像'
+    let tab2Title = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+
+    // Newest log is Tab 2's fresh empty AGY instance (no conversation streamed yet),
+    // followed by an older closed log and Tab 1's active log.
+    let agyLogs: AgyCliLogSnapshot[] = [
+      {
+        logPath: 'D:\\OrcaData\\antigravity-cli\\log\\cli-20261206_164714.log',
+        mtimeMs: 3000,
+        allSessionIds: [],
+        latestSessionId: null,
+        stopped: false
+      },
+      {
+        logPath: 'D:\\OrcaData\\antigravity-cli\\log\\cli-20261206_162933.log',
+        mtimeMs: 2000,
+        allSessionIds: ['579bf265-3dce-4337-bf5d-1162eb5409dd'],
+        latestSessionId: '579bf265-3dce-4337-bf5d-1162eb5409dd',
+        stopped: false
+      },
+      {
+        logPath: 'D:\\OrcaData\\antigravity-cli\\log\\cli-20261206_154605.log',
+        mtimeMs: 1000,
+        allSessionIds: ['e1a78d53-b40e-475b-bbb0-048e54480795'],
+        latestSessionId: 'e1a78d53-b40e-475b-bbb0-048e54480795',
+        stopped: false
+      }
+    ]
+
+    const titlesBySession = new Map<string, string>([
+      ['e1a78d53-b40e-475b-bbb0-048e54480795', '用户画像'],
+      ['579bf265-3dce-4337-bf5d-1162eb5409dd', 'orca cli 相关应用']
+    ])
+
+    const fakeCli: OrcaCliClient = {
+      async listTerminals(): Promise<TerminalSnapshot> {
+        return {
+          terminals: [
+            {
+              handle: 'term_existing',
+              ptyId: 'pty_existing',
+              worktreeId: 'ws::C:\\Users\\demo',
+              tabId: 'tab-existing',
+              leafId: 'leaf-existing',
+              title: tab1Title,
+              agentIdentity: 'antigravity'
+            },
+            {
+              handle: 'term_fresh',
+              ptyId: 'pty_fresh',
+              worktreeId: 'ws::C:\\Users\\demo',
+              tabId: 'tab-fresh',
+              leafId: 'leaf-fresh',
+              title: tab2Title,
+              agentIdentity: 'antigravity'
+            }
+          ],
+          visualLayouts: [
+            {
+              worktreeId: 'ws::C:\\Users\\demo',
+              root: {
+                type: 'group',
+                tabs: [
+                  {
+                    tabId: 'tab-existing',
+                    title: tab1Title,
+                    panes: {
+                      type: 'terminal',
+                      handle: 'term_existing',
+                      tabId: 'tab-existing',
+                      leafId: 'leaf-existing',
+                      title: tab1Title
+                    }
+                  },
+                  {
+                    tabId: 'tab-fresh',
+                    title: tab2Title,
+                    panes: {
+                      type: 'terminal',
+                      handle: 'term_fresh',
+                      tabId: 'tab-fresh',
+                      leafId: 'leaf-fresh',
+                      title: tab2Title
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      async renameTab(handle, title) {
+        if (handle === 'term_existing') tab1Title = title
+        if (handle === 'term_fresh') tab2Title = title
+      },
+      async setPaneTitle() {},
+      invalidateCache() {}
+    }
+
+    const host = mockHost({
+      capabilities: ['agent:read', 'workspace:read', 'history:read', 'storage:own', 'settings:own'],
+      settings: {
+        enabled: true,
+        maxLength: 32,
+        respectManualTitle: true,
+        splitPaneMode: 'pane-only',
+        showStatusBarItem: false
+      },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws::C:\\Users\\demo',
+              kind: 'folder',
+              name: 'demo',
+              path: 'C:\\Users\\demo',
+              branch: null,
+              hostId: 'local',
+              status: { state: 'active', unread: false, terminalCount: 2, lastActivityAt: 1 }
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': {
+          agents: [
+            {
+              terminalId: 'term_existing',
+              title: null,
+              agent: 'antigravity',
+              state: 'waiting',
+              stateStartedAt: 1,
+              sessionId: 'e1a78d53-b40e-475b-bbb0-048e54480795'
+            },
+            {
+              terminalId: 'term_fresh',
+              title: null,
+              agent: 'antigravity',
+              state: 'waiting',
+              stateStartedAt: 2,
+              sessionId: null
+            }
+          ]
+        },
+        'agent.listSessions': {
+          sessions: [
+            {
+              sessionId: 'e1a78d53-b40e-475b-bbb0-048e54480795',
+              agent: 'antigravity',
+              title: '根据你对我的了解，为我创建一版用户画像',
+              workspaceId: 'ws::C:\\Users\\demo',
+              hostId: 'local',
+              branch: '',
+              createdAt: 1,
+              updatedAt: 2,
+              messageCount: 2,
+              totalTokens: 100,
+              running: true
+            }
+          ],
+          truncated: false
+        }
+      }
+    })
+
+    let runtime: ReturnType<typeof worker.createWorkerRuntime> | null = null
+    const testWorker = await mountWorker(
+      {
+        default(orca) {
+          runtime = worker.createWorkerRuntime(orca, {
+            cli: fakeCli,
+            platform: 'win32',
+            liveDiscoverer: { async discover() { return [] } },
+            scanAgyLogs: () => agyLogs,
+            startupDelayMs: -1,
+            pollIntervalMs: 0,
+            enableFileWatchers: false,
+            retryDelaysMs: [],
+            lookupLocal: async (_agent, sessionId) => {
+              const title = sessionId ? titlesBySession.get(sessionId) : undefined
+              return title ? { title, authoritative: true, source: 'test' } : null
+            }
+          })
+        },
+        deactivate() {
+          runtime?.cleanup()
+        }
+      },
+      {
+        host,
+        events: ['agent.status.changed', 'workspace.changed'],
+        commands: ['syncNow']
+      }
+    )
+
+    assert.ok(runtime)
+    const r = runtime!
+
+    // 1. Fresh tab has no session yet -> must NOT steal Tab 1's running session title or older closed log
+    const beforeResume = await r.syncAllWorkspaces()
+    assert.equal(beforeResume.updated, 0)
+    assert.equal(tab1Title, '用户画像')
+    assert.equal(tab2Title, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
+
+    // Direct helper check: empty newest unclaimed log returns null rather than older closed log
+    assert.equal(
+      resolveUnclaimedAgySessionFromLogs(
+        agyLogs,
+        new Set(['D:\\OrcaData\\antigravity-cli\\log\\cli-20261206_154605.log']),
+        new Set(['e1a78d53-b40e-475b-bbb0-048e54480795']),
+        1
+      ),
+      null
+    )
+
+    // 2. User runs /resume in fresh tab (without sending any prompt, so host sessionId is still null)
+    agyLogs = [
+      {
+        logPath: 'D:\\OrcaData\\antigravity-cli\\log\\cli-20261206_164714.log',
+        mtimeMs: 4000,
+        allSessionIds: ['579bf265-3dce-4337-bf5d-1162eb5409dd'],
+        latestSessionId: '579bf265-3dce-4337-bf5d-1162eb5409dd',
+        stopped: false
+      },
+      agyLogs[1],
+      agyLogs[2]
+    ]
+
+    const afterResume = await r.syncAllWorkspaces()
+    assert.equal(afterResume.updated, 1)
+    assert.equal(tab1Title, '用户画像')
+    assert.equal(tab2Title, 'orca cli 相关应用')
 
     assert.equal(testWorker.refusals.length, 0)
     await testWorker.deactivate()

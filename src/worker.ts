@@ -5,6 +5,7 @@ import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   createLiveSessionDiscoverer,
   resolveAgySessionFromLogs,
+  resolveUnclaimedAgySessionFromLogs,
   scanRecentAgyCliLogs,
   type AgyCliLogSnapshot,
   type LiveSessionBinding,
@@ -264,7 +265,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
     agent: string | null | undefined,
     sessionId: string | null | undefined,
     workspaceId: string | null,
-    maxLength: number
+    maxLength: number,
+    excludeSessionIds?: ReadonlySet<string>
   ): Promise<ResolvedSessionTitle | null> {
     // 1. Prefer crisp local AI-generated or user-renamed session titles (AGY, Codex, Trae, Claude).
     if (sessionId) {
@@ -292,7 +294,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
       if (!match && !sessionId) {
         const normalizedAgent = (agent ?? '').toLowerCase()
         const running = sessions.filter(
-          (s) => s.running && (!normalizedAgent || s.agent.toLowerCase() === normalizedAgent)
+          (s) =>
+            s.running &&
+            (!normalizedAgent || s.agent.toLowerCase() === normalizedAgent) &&
+            !excludeSessionIds?.has(s.sessionId.toLowerCase())
         )
         if (running.length === 1) {
           match = running[0]
@@ -322,7 +327,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
     workspaceId: string | null,
     terminal: OrcaTerminalRecord | null,
     terminalId: string | null | undefined
-  ): Promise<{ agent: string | null; sessionId: string | null }> {
+  ): Promise<{ agent: string | null; sessionId: string | null; otherSessionIds: Set<string>; sameAgentUnboundCount: number }> {
+    const otherSessionIds = new Set<string>()
+    let sameAgentUnboundCount = 0
     try {
       const params = workspaceId && orca.api.minor >= 10 ? { workspaceId } : undefined
       const { agents } = await orca.host.call('agents.list', params)
@@ -330,16 +337,28 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
         [terminalId, terminal?.handle, terminal?.ptyId].filter((v): v is string => Boolean(v))
       )
       const matched = agents.find((a) => a.terminalId && candidates.has(a.terminalId))
+      const matchedAgent = (matched?.agent ?? terminal?.agentIdentity ?? '').toLowerCase()
+      for (const a of agents) {
+        const isSelf = Boolean(a.terminalId && candidates.has(a.terminalId))
+        if (!isSelf && a.sessionId) {
+          otherSessionIds.add(a.sessionId.toLowerCase())
+        }
+        if (matchedAgent && (a.agent ?? '').toLowerCase() === matchedAgent && !a.sessionId) {
+          sameAgentUnboundCount += 1
+        }
+      }
       if (matched) {
         return {
           agent: matched.agent ?? null,
-          sessionId: matched.sessionId ?? null
+          sessionId: matched.sessionId ?? null,
+          otherSessionIds,
+          sameAgentUnboundCount
         }
       }
     } catch {
       // Ignore if workspace is not focused or host call fails.
     }
-    return { agent: null, sessionId: null }
+    return { agent: null, sessionId: null, otherSessionIds, sameAgentUnboundCount }
   }
 
   function matchLiveBinding(
@@ -409,7 +428,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
     target: SyncTarget,
     preloadedBindings?: readonly LiveSessionBinding[],
     preloadedAgyLogs?: readonly AgyCliLogSnapshot[],
-    claimedAgyLogs?: Set<string>
+    claimedAgyLogs?: Set<string>,
+    claimedSessionIds?: Set<string>,
+    unclaimedAgyTerminalCount?: number
   ): Promise<SyncOutcome> {
     if (disposed) return { status: 'skipped', reason: 'disposed', authoritative: true }
 
@@ -444,6 +465,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
       let agent = target.agent ?? terminal.agentIdentity ?? null
       let sessionId = target.sessionId ?? null
       let hasOsLiveBinding = Boolean(target.forceLiveSession)
+      const excludeSessionIds = new Set<string>(claimedSessionIds ?? [])
+      let unboundSameAgentCount = unclaimedAgyTerminalCount ?? 0
 
       // Prefer live OS-level session binding when available (reflects live /resume even before any prompt is sent)
       if (!target.forceLiveSession) {
@@ -464,16 +487,43 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
         )
         agent = agent ?? hostInfo.agent
         sessionId = sessionId ?? hostInfo.sessionId
+        for (const otherId of hostInfo.otherSessionIds) {
+          excludeSessionIds.add(otherId)
+        }
+        if (unboundSameAgentCount === 0 && hostInfo.sameAgentUnboundCount > 0) {
+          unboundSameAgentCount = hostInfo.sameAgentUnboundCount
+        }
       }
 
       // Windows / non-lsof live /resume tracking for Antigravity via interactive cli-*.log stream history
       const normalizedAgent = (agent ?? '').toLowerCase()
-      if (!hasOsLiveBinding && normalizedAgent === 'antigravity' && sessionId) {
+      if (!hasOsLiveBinding && normalizedAgent === 'antigravity') {
         const logs = preloadedAgyLogs ?? scanAgyLogs()
-        const liveSessionId = resolveAgySessionFromLogs(sessionId, logs, claimedAgyLogs)
-        if (liveSessionId) {
-          sessionId = liveSessionId
+        const usedLogs = claimedAgyLogs ?? new Set<string>()
+        if (sessionId) {
+          const liveSessionId = resolveAgySessionFromLogs(sessionId, logs, usedLogs)
+          if (liveSessionId) {
+            sessionId = liveSessionId
+          }
+        } else {
+          // Claim other terminals' logs first so we never steal another tab's log
+          for (const otherId of excludeSessionIds) {
+            resolveAgySessionFromLogs(otherId, logs, usedLogs)
+          }
+          const unclaimedSessionId = resolveUnclaimedAgySessionFromLogs(
+            logs,
+            usedLogs,
+            excludeSessionIds,
+            Math.max(1, unboundSameAgentCount)
+          )
+          if (unclaimedSessionId) {
+            sessionId = unclaimedSessionId
+          }
         }
+      }
+
+      if (sessionId) {
+        claimedSessionIds?.add(sessionId.toLowerCase())
       }
 
       let resolved: ResolvedSessionTitle | null = null
@@ -494,7 +544,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
           agent,
           sessionId,
           target.workspaceId ?? terminal.worktreeId ?? null,
-          settings.maxLength
+          settings.maxLength,
+          excludeSessionIds
         )
       }
       if (!resolved) {
@@ -717,7 +768,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
     workspaceId: string,
     preloadedBindings?: readonly LiveSessionBinding[],
     preloadedAgyLogs?: readonly AgyCliLogSnapshot[],
-    claimedAgyLogs?: Set<string>
+    claimedAgyLogs?: Set<string>,
+    claimedSessionIds?: Set<string>
   ): Promise<{ updated: number; checked: number }> {
     if (disposed) return { updated: 0, checked: 0 }
     const settings = await readSettings(orca)
@@ -728,10 +780,22 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
     try {
       const bindings = preloadedBindings ?? (await liveDiscoverer.discover())
       const agyLogs = preloadedAgyLogs ?? (isPosixLiveDiscovery ? undefined : scanAgyLogs())
-      const claimed = claimedAgyLogs ?? new Set<string>()
+      const claimedLogs = claimedAgyLogs ?? new Set<string>()
+      const claimedSessions = claimedSessionIds ?? new Set<string>()
       const params = orca.api.minor >= 10 ? { workspaceId } : undefined
       const { agents } = await orca.host.call('agents.list', params)
-      for (const item of agents) {
+
+      // Two-pass order: process terminals that already have a host sessionId first so they claim
+      // their own logs & session IDs before any freshly opened terminal (sessionId === null) runs.
+      const boundItems = agents.filter((a) => Boolean(a.sessionId))
+      const unboundItems = agents.filter((a) => !a.sessionId && Boolean(a.terminalId))
+      const unboundAgyCount = unboundItems.filter((a) => (a.agent ?? '').toLowerCase() === 'antigravity').length
+
+      for (const item of boundItems) {
+        if (item.sessionId) claimedSessions.add(item.sessionId.toLowerCase())
+      }
+
+      for (const item of [...boundItems, ...unboundItems]) {
         if (!item.terminalId && !item.sessionId) continue
         checked += 1
         const res = await syncSingleTarget(
@@ -743,7 +807,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
           },
           bindings,
           agyLogs,
-          claimed
+          claimedLogs,
+          claimedSessions,
+          !item.sessionId && (item.agent ?? '').toLowerCase() === 'antigravity' ? unboundAgyCount : undefined
         )
         if (res.status === 'updated') updated += 1
       }
@@ -770,11 +836,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
       const bindings = isPosixLiveDiscovery ? await liveDiscoverer.discover() : []
       const agyLogs = isPosixLiveDiscovery ? undefined : scanAgyLogs()
       const claimedAgyLogs = new Set<string>()
+      const claimedSessionIds = new Set<string>()
       const { workspaces } = await orca.host.call('workspace.list', { includeStatus: true })
       const targets = workspaces.filter((w) => (w.status?.terminalCount ?? 1) > 0)
       for (const ws of targets) {
         workspacesCount += 1
-        const res = await syncWorkspace(ws.id, bindings, agyLogs, claimedAgyLogs)
+        const res = await syncWorkspace(ws.id, bindings, agyLogs, claimedAgyLogs, claimedSessionIds)
         updated += res.updated
         checked += res.checked
       }
