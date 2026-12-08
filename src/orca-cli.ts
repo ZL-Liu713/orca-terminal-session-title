@@ -9,6 +9,7 @@ export type OrcaTerminalRecord = {
   handle: string
   ptyId?: string
   worktreeId?: string
+  worktreePath?: string
   tabId: string
   leafId: string
   title?: string | null
