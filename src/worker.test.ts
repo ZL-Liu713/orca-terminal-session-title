@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import {
   extractSessionFromOpenFile,
+  inspectAgyCliLogOwnership,
   isOrcaManagedTerminalProcess,
   parseAgyActiveConversationFromLog,
   parseAgyConversationHistoryFromLog,
@@ -12,6 +13,7 @@ import {
   parseProcessTable,
   resolveAgySessionFromLogs,
   resolveUnclaimedAgySessionFromLogs,
+  scanRecentAgyCliLogs,
   type AgyCliLogSnapshot,
   type LiveSessionBinding
 } from './live-sessions'
@@ -299,7 +301,30 @@ describe('live-sessions parsers', () => {
       terminalHandle: 'term_abc',
       paneKey: 'tab-2:leaf-2',
       tabId: 'tab-2',
-      worktreeId: 'repo::/ws'
+      worktreeId: 'repo::/ws',
+      cliConversationId: null
+    })
+
+    // Preserves spaces in ORCA_WORKTREE_ID, strips single quotes from Codex args, and captures --conversation
+    const spacedAndQuoted = parseOrcaEnvFromPsOutput(
+      [
+        '27002 agy --conversation 66666666-7777-8888-9999-aaaaaaaaaaaa ORCA_TERMINAL_HANDLE=term_111 ORCA_PANE_KEY=tab-a:leaf-a ORCA_WORKTREE_ID=repo-1::/Users/demo/Work Spaces/Team Repo TERM_PROGRAM=orca',
+        "20748 codex -c shell_environment_policy.set.ORCA_TERMINAL_HANDLE='term_222' -c shell_environment_policy.set.ORCA_WORKTREE_ID='repo-2::/Users/demo/My App' ORCA_PANE_KEY=tab-b:leaf-b"
+      ].join('\n')
+    )
+    assert.deepEqual(spacedAndQuoted.get(27002), {
+      terminalHandle: 'term_111',
+      paneKey: 'tab-a:leaf-a',
+      tabId: null,
+      worktreeId: 'repo-1::/Users/demo/Work Spaces/Team Repo',
+      cliConversationId: '66666666-7777-8888-9999-aaaaaaaaaaaa'
+    })
+    assert.deepEqual(spacedAndQuoted.get(20748), {
+      terminalHandle: 'term_222',
+      paneKey: 'tab-b:leaf-b',
+      tabId: null,
+      worktreeId: 'repo-2::/Users/demo/My App',
+      cliConversationId: null
     })
 
     const lsofMap = parseLsofFilesByPid(
@@ -343,6 +368,52 @@ describe('live-sessions parsers', () => {
     assert.equal(isOrcaManagedTerminalProcess(48912, table), true)
     assert.equal(isOrcaManagedTerminalProcess(12355, table), false)
     assert.equal(isOrcaManagedTerminalProcess(9117, table), false)
+  })
+
+  test('detects shared same-second AGY cli-*.log collisions and excludes them from log-based binding', () => {
+    const cleanHead = [
+      'I1209 10:21:40.372059 40 server.go:3071] Starting language server process with pid 27002',
+      'I1209 10:21:40.511588 484 conversation_manager.go:1604] Streaming conversation 11111111-2222-3333-4444-555555555555'
+    ].join('\n')
+    assert.deepEqual(inspectAgyCliLogOwnership(cleanHead, cleanHead, 27002), {
+      headerPids: [27002],
+      shared: false
+    })
+    // Different expected PID -> log header belongs to another process
+    assert.equal(inspectAgyCliLogOwnership(cleanHead, cleanHead, 27003).shared, true)
+
+    // Two PIDs in header -> shared
+    const twoPidHead = [
+      'I1209 10:21:40.372059 40 server.go:3071] Starting language server process with pid 27002',
+      'I1209 10:21:40.380112 41 server.go:3071] Starting language server process with pid 27003'
+    ].join('\n')
+    assert.equal(inspectAgyCliLogOwnership(twoPidHead, twoPidHead, 27002).shared, true)
+
+    // Interleaved mid-line glog write from two concurrent writers in the same second -> shared
+    const interleavedTail =
+      'I1209 10:21:40.511550 467 conversation_manager.go:1604] Streaming conversation 99999999I1209 10:21:40.511588 484 conversation_manager.go:1604] Streaming conversation 11111111-2222-3333-4444-555555555555'
+    assert.equal(inspectAgyCliLogOwnership(cleanHead, interleavedTail, 27002).shared, true)
+
+    // scanRecentAgyCliLogs skips shared logs while keeping clean single-PID logs
+    const tmp = mkdtempSync(join(tmpdir(), 'orca-shared-log-'))
+    try {
+      const logDir = join(tmp, 'log')
+      mkdirSync(logDir, { recursive: true })
+      writeFileSync(join(logDir, 'cli-20261209_102140.log'), `${cleanHead}\n${interleavedTail}\n`, 'utf8')
+      writeFileSync(
+        join(logDir, 'cli-20261209_102145.log'),
+        [
+          'I1209 10:21:45.100000 10 server.go:3071] Starting language server process with pid 27010',
+          'I1209 10:21:45.200000 12 conversation_manager.go:1604] Streaming conversation 22222222-3333-4444-5555-666666666666'
+        ].join('\n') + '\n',
+        'utf8'
+      )
+      const snaps = scanRecentAgyCliLogs(tmp)
+      assert.equal(snaps.length, 1)
+      assert.equal(snaps[0].latestSessionId, '22222222-3333-4444-5555-666666666666')
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })
 

@@ -22,6 +22,7 @@ type PidEnvInfo = {
   paneKey: string | null
   tabId: string | null
   worktreeId: string | null
+  cliConversationId: string | null
 }
 
 const AGENT_BIN_MAP: Record<string, string> = {
@@ -96,8 +97,42 @@ export function extractSessionFromOpenFile(
   return null
 }
 
+function stripWrappingQuotes(value: string): string {
+  const trimmed = value.trim()
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+      (trimmed.startsWith('"') && trimmed.endsWith('"')))
+  ) {
+    return trimmed.slice(1, -1)
+  }
+  return trimmed.replace(/^['"]+|['"]+$/g, '')
+}
+
+function extractEnvVarFromPsLine(line: string, name: string, allowSpaces = false): string | null {
+  const quoted = new RegExp(`(?:^|[\\s.])${name}=(?:'([^']*)'|"([^"]*)")`).exec(line)
+  if (quoted) {
+    const val = (quoted[1] ?? quoted[2] ?? '').trim()
+    return val || null
+  }
+  if (allowSpaces) {
+    // Capture up to the next ` KEY=` env assignment or end-of-line so paths containing spaces
+    // (e.g. `/Users/demo/Work Spaces/My Repo`) are preserved intact.
+    const spaced = new RegExp(`(?:^|\\s)${name}=(.+?)(?=\\s+[A-Za-z_][A-Za-z0-9_]*=|\\s*$)`).exec(line)
+    if (spaced) {
+      const val = stripWrappingQuotes(spaced[1])
+      return val || null
+    }
+  }
+  const simple = new RegExp(`(?:^|[\\s.])${name}=([^\\s]+)`).exec(line)
+  if (!simple) return null
+  const val = stripWrappingQuotes(simple[1])
+  return val || null
+}
+
 /**
- * Parses `ps eww -o pid=,command=` output and extracts ONLY non-sensitive Orca terminal identity env vars.
+ * Parses `ps eww -o pid=,command=` output and extracts ONLY non-sensitive Orca terminal identity env vars
+ * (plus optional `--conversation <UUID>` CLI flag for Antigravity).
  */
 export function parseOrcaEnvFromPsOutput(stdout: string): Map<number, PidEnvInfo> {
   const result = new Map<number, PidEnvInfo>()
@@ -109,19 +144,21 @@ export function parseOrcaEnvFromPsOutput(stdout: string): Map<number, PidEnvInfo
     const pid = Number.parseInt(pidMatch[1], 10)
     if (!Number.isFinite(pid)) continue
 
-    const handleMatch = /\bORCA_TERMINAL_HANDLE=(term_[^\s]+)/.exec(line)
-    const paneMatch = /\bORCA_PANE_KEY=([^\s]+)/.exec(line)
-    const agentPaneMatch = /\bORCA_AGENT_PANE=([^\s]+)/.exec(line)
-    const tabMatch = /\bORCA_TAB_ID=([^\s]+)/.exec(line)
-    const wtMatch = /\bORCA_WORKTREE_ID=([^\s]+)/.exec(line)
-
-    const terminalHandle = handleMatch?.[1] ?? null
-    const paneKey = paneMatch?.[1] ?? agentPaneMatch?.[1] ?? null
-    const tabId = tabMatch?.[1] ?? null
-    const worktreeId = wtMatch?.[1] ?? null
+    const rawHandle = extractEnvVarFromPsLine(line, 'ORCA_TERMINAL_HANDLE')
+    const terminalHandle = rawHandle && rawHandle.startsWith('term_') ? rawHandle : null
+    const paneKey =
+      extractEnvVarFromPsLine(line, 'ORCA_PANE_KEY') ??
+      extractEnvVarFromPsLine(line, 'ORCA_AGENT_PANE')
+    const tabId = extractEnvVarFromPsLine(line, 'ORCA_TAB_ID')
+    const worktreeId = extractEnvVarFromPsLine(line, 'ORCA_WORKTREE_ID', true)
+    const convMatch =
+      /(?:^|\s)--conversation(?:=|\s+)['"]?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})['"]?/i.exec(
+        line
+      )
+    const cliConversationId = convMatch?.[1] ?? null
 
     if (terminalHandle || paneKey || tabId) {
-      result.set(pid, { terminalHandle, paneKey, tabId, worktreeId })
+      result.set(pid, { terminalHandle, paneKey, tabId, worktreeId, cliConversationId })
     }
   }
   return result
@@ -165,6 +202,40 @@ const AGY_STREAMING_RE =
   /(?:Streaming conversation|Starting conversation update stream for)\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
 const AGY_STOPPING_RE = /Stopping conversation stream/i
 const AGY_PRINT_MODE_RE = /Print mode: starting/i
+const AGY_HEADER_PID_RE = /Starting language server process with pid\s+(\d+)/g
+const AGY_MIDLINE_GLOG_RE = /[^\r\n][IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d{6}\s+\d+\s+[A-Za-z0-9_.-]+:\d+\]/
+
+/**
+ * Inspects an AGY `cli-YYYYMMDD_HHMMSS.log` file's header (and optional tail) to determine
+ * whether two `agy` processes started in the same second and collided on the same log file.
+ * Returns `shared: true` when multiple PIDs wrote into the log or when `expectedPid` does not
+ * match the PID recorded in the log header.
+ */
+export function inspectAgyCliLogOwnership(
+  headText: string,
+  tailText?: string | null,
+  expectedPid?: number
+): { headerPids: number[]; shared: boolean } {
+  const pids = new Set<number>()
+  AGY_HEADER_PID_RE.lastIndex = 0
+  let m: RegExpExecArray | null
+  while ((m = AGY_HEADER_PID_RE.exec(headText)) !== null) {
+    const parsed = Number.parseInt(m[1], 10)
+    if (Number.isFinite(parsed)) pids.add(parsed)
+  }
+
+  const headerPids = Array.from(pids)
+  if (headerPids.length > 1) {
+    return { headerPids, shared: true }
+  }
+  if (expectedPid !== undefined && headerPids.length === 1 && headerPids[0] !== expectedPid) {
+    return { headerPids, shared: true }
+  }
+  if (AGY_MIDLINE_GLOG_RE.test(headText) || (tailText ? AGY_MIDLINE_GLOG_RE.test(tailText) : false)) {
+    return { headerPids, shared: true }
+  }
+  return { headerPids, shared: false }
+}
 
 export type AgyLogHistory = {
   allSessionIds: string[]
@@ -266,8 +337,12 @@ export function scanRecentAgyCliLogs(
 
   const snapshots: AgyCliLogSnapshot[] = []
   for (const entry of candidates) {
+    const head = readHeadUtf8(entry.logPath, 8 * 1024) ?? ''
     const tail = readTailUtf8(entry.logPath, 512 * 1024)
     if (!tail) continue
+    // Two agy processes launched within the same second collide on `cli-YYYYMMDD_HHMMSS.log`;
+    // skip shared logs so neither terminal steals the other's session title.
+    if (inspectAgyCliLogOwnership(head, tail).shared) continue
     const parsed = parseAgyConversationHistoryFromLog(tail)
     if (parsed.isPrintMode) continue
     snapshots.push({
@@ -324,6 +399,29 @@ export function resolveUnclaimedAgySessionFromLogs(
   if (claimedSessionIds.has(newestUnclaimed.latestSessionId.toLowerCase())) return null
   claimedLogPaths.add(newestUnclaimed.logPath)
   return newestUnclaimed.latestSessionId
+}
+
+function readHeadUtf8(filePath: string, maxBytes = 8 * 1024): string | null {
+  let fd: number | null = null
+  try {
+    fd = openSync(filePath, 'r')
+    const size = fstatSync(fd).size
+    if (size <= 0) return ''
+    const length = Math.min(size, maxBytes)
+    const buf = Buffer.allocUnsafe(length)
+    const bytesRead = readSync(fd, buf, 0, length, 0)
+    return buf.subarray(0, bytesRead).toString('utf8')
+  } catch {
+    return null
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
 }
 
 function readTailUtf8(filePath: string, maxBytes = 256 * 1024): string | null {
@@ -507,6 +605,37 @@ export function createLiveSessionDiscoverer(): LiveSessionDiscoverer {
       const filesByPid = parseLsofFilesByPid(lsofOut)
       const bestByTarget = new Map<string, { binding: LiveSessionBinding; mtime: number }>()
 
+      // Pre-scan AGY write-mode cli-*.log writers and exclusive presence/*.lock owners across all live PIDs.
+      // Because `agy` names log files to 1-second precision (`cli-YYYYMMDD_HHMMSS.log`), two tabs restored
+      // in the same second share one log file; relying on a shared log causes both tabs to get the same title.
+      const agyLogWriters = new Map<string, Set<number>>()
+      const agyPresenceOwner = new Map<string, Set<number>>()
+      for (const pid of orcaPids) {
+        if (agentByPid.get(pid) !== 'antigravity') continue
+        const files = filesByPid.get(pid)
+        if (!files) continue
+        for (const f of files) {
+          if ((f.access === 'w' || f.access === 'u') && /\/log\/cli-[^/]+\.log$/.test(f.path)) {
+            let writers = agyLogWriters.get(f.path)
+            if (!writers) {
+              writers = new Set<number>()
+              agyLogWriters.set(f.path, writers)
+            }
+            writers.add(pid)
+          }
+          const presence = /\/presence\/([0-9a-f-]{36})\.lock$/i.exec(f.path)
+          if (presence) {
+            const sid = presence[1].toLowerCase()
+            let owners = agyPresenceOwner.get(sid)
+            if (!owners) {
+              owners = new Set<number>()
+              agyPresenceOwner.set(sid, owners)
+            }
+            owners.add(pid)
+          }
+        }
+      }
+
       for (const pid of orcaPids) {
         const env = pidEnvCache.get(pid)
         const agent = agentByPid.get(pid)
@@ -515,22 +644,29 @@ export function createLiveSessionDiscoverer(): LiveSessionDiscoverer {
 
         let best: { sessionId: string; priority: number; mtime: number; source: string } | null = null
 
-        // For Antigravity, the PID's own write-mode cli-*.log records every /resume switch immediately
+        // For Antigravity, an exclusive write-mode cli-*.log records every /resume switch immediately
         // ("Streaming conversation <UUID>"), even before presence/<UUID>.lock is updated on the next turn.
+        // Skip the log whenever multiple PIDs share it (same-second launch collision) or another PID owns its session.
         if (agent === 'antigravity') {
           const ownLog = files.find(
             (f) => (f.access === 'w' || f.access === 'u') && /\/log\/cli-[^/]+\.log$/.test(f.path)
           )
-          if (ownLog) {
+          const writerCount = ownLog ? agyLogWriters.get(ownLog.path)?.size ?? 0 : 0
+          if (ownLog && writerCount <= 1) {
+            const head = readHeadUtf8(ownLog.path, 8 * 1024) ?? ''
             const tail = readTailUtf8(ownLog.path)
-            if (tail) {
+            if (tail && !inspectAgyCliLogOwnership(head, tail, pid).shared) {
               const parsedLog = parseAgyActiveConversationFromLog(tail)
               if (parsedLog.sessionId) {
-                best = {
-                  sessionId: parsedLog.sessionId,
-                  priority: 4,
-                  mtime: safeMtimeMs(ownLog.path),
-                  source: 'lsof:agy-cli-log'
+                const owners = agyPresenceOwner.get(parsedLog.sessionId.toLowerCase())
+                const ownedByOtherPid = Boolean(owners && owners.size > 0 && !owners.has(pid))
+                if (!ownedByOtherPid) {
+                  best = {
+                    sessionId: parsedLog.sessionId,
+                    priority: 4,
+                    mtime: safeMtimeMs(ownLog.path),
+                    source: 'lsof:agy-cli-log'
+                  }
                 }
               }
             }
@@ -549,6 +685,16 @@ export function createLiveSessionDiscoverer(): LiveSessionDiscoverer {
             ) {
               best = { ...hit, mtime }
             }
+          }
+        }
+
+        // Last-resort fallback for restored Antigravity tabs sharing a log before opening presence/*.lock
+        if (!best && agent === 'antigravity' && env.cliConversationId) {
+          best = {
+            sessionId: env.cliConversationId,
+            priority: 1,
+            mtime: 0,
+            source: 'ps:agy-cli-arg'
           }
         }
 
