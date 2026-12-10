@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "terminal-session-title",
   "name": "Terminal Session Title",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Automatically keeps Orca terminal tab and pane titles synced with the active AI agent session name across Antigravity, Codex, Claude Code, Trae, and all other Orca-supported agents — including live /resume and /rename updates.",
   "author": {
     "name": "ZL-Liu713",

@@ -32,9 +32,11 @@ import {
 import * as worker from './worker'
 
 describe('title-resolver utilities', () => {
-  test('sanitizes ANSI, whitespace, placeholders, and truncates safely on Unicode boundaries', () => {
+  test('sanitizes ANSI, whitespace, placeholders, synthetic agent-id fallbacks, and truncates safely on Unicode boundaries', () => {
     assert.equal(sanitizeTitle('  \u001b[32mRefactor Auth Middleware\u001b[0m \n ', 32), 'Refactor Auth Middleware')
     assert.equal(sanitizeTitle('New Chat', 32), null)
+    assert.equal(sanitizeTitle('Antigravity deadbeef', 32), null)
+    assert.equal(sanitizeTitle('Codex a1b2c3d4', 32), null)
     assert.equal(sanitizeTitle('   ', 32), null)
     assert.equal(sanitizeTitle('一二三四五六七八九十', 8), '一二三四五六七…')
   })
@@ -49,6 +51,7 @@ describe('title-resolver utilities', () => {
     assert.equal(isDefaultTerminalTitle('C:\\Program Files\\PowerShell\\7\\pwsh.exe'), true)
     assert.equal(isDefaultTerminalTitle('C:\\Windows\\System32\\cmd.exe'), true)
     assert.equal(isDefaultTerminalTitle('antigravity'), true)
+    assert.equal(isDefaultTerminalTitle('Antigravity deadbeef'), true)
     assert.equal(isDefaultTerminalTitle('codex'), true)
     assert.equal(isDefaultTerminalTitle('Backend API'), false)
     assert.equal(isDefaultTerminalTitle('Release Notes'), false)
@@ -290,6 +293,13 @@ describe('live-sessions parsers', () => {
         '/Users/demo/.claude/projects/-Users-demo/33333333-4444-5555-6666-777777777777.jsonl'
       )?.sessionId,
       '33333333-4444-5555-6666-777777777777'
+    )
+    assert.equal(
+      extractSessionFromOpenFile(
+        'claude',
+        '/Users/demo/.claude/projects/-Users-demo/33333333-4444-5555-6666-777777777777/subagents/44444444-5555-6666-7777-888888888888.jsonl'
+      ),
+      null
     )
   })
 
@@ -689,12 +699,14 @@ describe('worker runtime behavior', () => {
   })
 
   test('supports Windows live /resume and /rename via AGY cli log history, Codex OSC title, and known session titles', async () => {
-    // 1. Unit assertions for Windows helpers
+    // 1. Unit assertions for Windows helpers — ignores subagent `Starting conversation update stream for` lines
     const history = parseAgyConversationHistoryFromLog(
       [
-        'I1206 14:38:56 server.go] Streaming conversation 11111111-2222-3333-4444-555555555555',
-        'I1206 15:10:00 server.go] Stopping conversation stream',
-        'I1206 15:10:01 server.go] Starting conversation update stream for aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        'I1206 14:38:56 conversation_manager.go:1639] Streaming conversation 11111111-2222-3333-4444-555555555555',
+        'I1206 14:39:10 server.go:1386] Starting conversation update stream for 99999999-8888-7777-6666-555555555555',
+        'I1206 15:10:00 conversation_manager.go:1561] Stopping conversation stream',
+        'I1206 15:10:01 conversation_manager.go:1639] Streaming conversation aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+        'I1206 15:12:00 server.go:1386] Starting conversation update stream for ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb'
       ].join('\n')
     )
     assert.deepEqual(history.allSessionIds, [

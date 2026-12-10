@@ -89,6 +89,10 @@ const DEFAULT_SHELL_OR_AGENT_TITLES = new Set([
   'amp'
 ])
 
+// Synthetic fallback titles generated for untitled/subagent sessions (e.g. "Antigravity deadbeef")
+const SYNTHETIC_AGENT_ID_TITLE_RE =
+  /^(?:antigravity|agy|codex|claude(?:\s+code)?|openclaude|trae(?:-cli)?|opencode2?|cursor(?:-agent)?|gemini|qwen(?:-code)?|kimi(?:-code)?|copilot|aider|droid|grok|devin|pi|kiro|hermes|omp|muse|zcode|qoder(?:-cn)?|codebuddy|mimo-code|prime-agent|dsh|jcode|amp)\s+[0-9a-f]{6,12}$/i
+
 export function sanitizeTitle(raw: string | null | undefined, maxLength = 32): string | null {
   if (!raw || typeof raw !== 'string') return null
   const cleaned = raw
@@ -99,6 +103,7 @@ export function sanitizeTitle(raw: string | null | undefined, maxLength = 32): s
 
   if (!cleaned) return null
   if (PLACEHOLDER_TITLES.has(cleaned.toLowerCase())) return null
+  if (SYNTHETIC_AGENT_ID_TITLE_RE.test(cleaned)) return null
 
   const limit = Number.isFinite(maxLength) ? Math.max(8, Math.min(120, Math.floor(maxLength))) : 32
   const chars = Array.from(cleaned)
@@ -209,6 +214,7 @@ export function isDefaultTerminalTitle(
   const normalized = stripped.trim().toLowerCase()
   if (/^terminal(\s+\d+)?$/.test(normalized)) return true
   if (DEFAULT_SHELL_OR_AGENT_TITLES.has(normalized)) return true
+  if (SYNTHETIC_AGENT_ID_TITLE_RE.test(normalized)) return true
   const base = normalized.split(/[\\/]/).pop() ?? normalized
   const baseNoExt = base.endsWith('.exe') ? base.slice(0, -4) : base
   if (DEFAULT_SHELL_OR_AGENT_TITLES.has(base) || DEFAULT_SHELL_OR_AGENT_TITLES.has(baseNoExt)) return true

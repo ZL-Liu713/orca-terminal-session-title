@@ -85,7 +85,11 @@ export function extractSessionFromOpenFile(
   }
 
   if (agent === 'claude') {
-    if (filePath.includes('/.claude/projects/') && filePath.endsWith('.jsonl')) {
+    if (
+      filePath.includes('/.claude/projects/') &&
+      !filePath.includes('/subagents/') &&
+      filePath.endsWith('.jsonl')
+    ) {
       const m = UUID_RE.exec(basename(filePath))
       if (m) {
         return { sessionId: m[1], priority: 3, source: 'lsof:claude-transcript' }
@@ -198,8 +202,11 @@ export function parseLsofFilesByPid(stdout: string): Map<number, LsofOpenFile[]>
   return byPid
 }
 
+// Match ONLY the foreground TUI stream switch (`conversation_manager.go] Streaming conversation <UUID>`).
+// Do NOT match `server.go] Starting conversation update stream for <UUID>`, which is also emitted
+// for background subagents and swarm workers and would otherwise overwrite the parent tab title.
 const AGY_STREAMING_RE =
-  /(?:Streaming conversation|Starting conversation update stream for)\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+  /Streaming conversation\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
 const AGY_STOPPING_RE = /Stopping conversation stream/i
 const AGY_PRINT_MODE_RE = /Print mode: starting/i
 const AGY_HEADER_PID_RE = /Starting language server process with pid\s+(\d+)/g

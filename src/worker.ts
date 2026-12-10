@@ -984,7 +984,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
   const runtime = createWorkerRuntime(orca)
   activeCleanup = runtime.cleanup
-  orca.log('Terminal Session Title plugin activated (v1.0.2 live-sync)')
+  orca.log('Terminal Session Title plugin activated (v1.0.3 live-sync)')
 }
 
 export function deactivate(): void {
