@@ -15,6 +15,8 @@ export type LiveSessionBinding = {
   tabId: string | null
   worktreeId: string | null
   source: string
+  /** Monotonic count of foreground stream starts seen in this PID's log (increments on /resume, even to the same session). */
+  streamCount?: number
 }
 
 type PidEnvInfo = {
@@ -249,6 +251,7 @@ export type AgyLogHistory = {
   latestSessionId: string | null
   stopped: boolean
   isPrintMode: boolean
+  streamCount: number
 }
 
 /**
@@ -262,6 +265,7 @@ export function parseAgyConversationHistoryFromLog(logTail: string): AgyLogHisto
   let latestSessionId: string | null = null
   let stopped = false
   let isPrintMode = false
+  let streamCount = 0
 
   for (const line of lines) {
     if (!line) continue
@@ -271,6 +275,7 @@ export function parseAgyConversationHistoryFromLog(logTail: string): AgyLogHisto
     const streamMatch = AGY_STREAMING_RE.exec(line)
     if (streamMatch) {
       const id = streamMatch[1]
+      streamCount += 1
       if (!seen.has(id)) {
         seen.add(id)
         ordered.push(id)
@@ -289,7 +294,8 @@ export function parseAgyConversationHistoryFromLog(logTail: string): AgyLogHisto
     allSessionIds: ordered,
     latestSessionId,
     stopped,
-    isPrintMode
+    isPrintMode,
+    streamCount
   }
 }
 
@@ -299,9 +305,9 @@ export function parseAgyConversationHistoryFromLog(logTail: string): AgyLogHisto
  */
 export function parseAgyActiveConversationFromLog(
   logTail: string
-): { sessionId: string | null; stopped: boolean } {
+): { sessionId: string | null; stopped: boolean; streamCount: number } {
   const history = parseAgyConversationHistoryFromLog(logTail)
-  return { sessionId: history.latestSessionId, stopped: history.stopped }
+  return { sessionId: history.latestSessionId, stopped: history.stopped, streamCount: history.streamCount }
 }
 
 export type AgyCliLogSnapshot = {
@@ -649,7 +655,9 @@ export function createLiveSessionDiscoverer(): LiveSessionDiscoverer {
         const files = filesByPid.get(pid)
         if (!env || !agent || !files || files.length === 0) continue
 
-        let best: { sessionId: string; priority: number; mtime: number; source: string } | null = null
+        let best: { sessionId: string; priority: number; mtime: number; source: string; streamCount?: number } | null =
+          null
+        let sharedLogStreamCount: number | undefined
 
         // For Antigravity, an exclusive write-mode cli-*.log records every /resume switch immediately
         // ("Streaming conversation <UUID>"), even before presence/<UUID>.lock is updated on the next turn.
@@ -659,12 +667,13 @@ export function createLiveSessionDiscoverer(): LiveSessionDiscoverer {
             (f) => (f.access === 'w' || f.access === 'u') && /\/log\/cli-[^/]+\.log$/.test(f.path)
           )
           const writerCount = ownLog ? agyLogWriters.get(ownLog.path)?.size ?? 0 : 0
-          if (ownLog && writerCount <= 1) {
+          if (ownLog) {
             const head = readHeadUtf8(ownLog.path, 8 * 1024) ?? ''
             const tail = readTailUtf8(ownLog.path)
-            if (tail && !inspectAgyCliLogOwnership(head, tail, pid).shared) {
+            if (tail) {
               const parsedLog = parseAgyActiveConversationFromLog(tail)
-              if (parsedLog.sessionId) {
+              sharedLogStreamCount = parsedLog.streamCount
+              if (writerCount <= 1 && !inspectAgyCliLogOwnership(head, tail, pid).shared && parsedLog.sessionId) {
                 const owners = agyPresenceOwner.get(parsedLog.sessionId.toLowerCase())
                 const ownedByOtherPid = Boolean(owners && owners.size > 0 && !owners.has(pid))
                 if (!ownedByOtherPid) {
@@ -672,7 +681,8 @@ export function createLiveSessionDiscoverer(): LiveSessionDiscoverer {
                     sessionId: parsedLog.sessionId,
                     priority: 4,
                     mtime: safeMtimeMs(ownLog.path),
-                    source: 'lsof:agy-cli-log'
+                    source: 'lsof:agy-cli-log',
+                    streamCount: parsedLog.streamCount
                   }
                 }
               }
@@ -690,7 +700,7 @@ export function createLiveSessionDiscoverer(): LiveSessionDiscoverer {
               hit.priority > best.priority ||
               (hit.priority === best.priority && mtime > best.mtime)
             ) {
-              best = { ...hit, mtime }
+              best = { ...hit, mtime, streamCount: sharedLogStreamCount }
             }
           }
         }
@@ -701,7 +711,8 @@ export function createLiveSessionDiscoverer(): LiveSessionDiscoverer {
             sessionId: env.cliConversationId,
             priority: 1,
             mtime: 0,
-            source: 'ps:agy-cli-arg'
+            source: 'ps:agy-cli-arg',
+            streamCount: sharedLogStreamCount
           }
         }
 
@@ -715,7 +726,8 @@ export function createLiveSessionDiscoverer(): LiveSessionDiscoverer {
             paneKey: env.paneKey,
             tabId: env.tabId,
             worktreeId: env.worktreeId,
-            source: best.source
+            source: best.source,
+            ...(best.streamCount !== undefined ? { streamCount: best.streamCount } : {})
           }
           const prev = bestByTarget.get(targetKey)
           if (!prev || best.mtime > prev.mtime) {

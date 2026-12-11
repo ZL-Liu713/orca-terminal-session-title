@@ -19,6 +19,7 @@ import {
 } from './live-sessions'
 import { inspectTabLayout, type OrcaCliClient, type TerminalSnapshot } from './orca-cli'
 import {
+  collectAllLocalNamedSessionTitles,
   extractAntigravityFirstUserPrompt,
   extractCodexTerminalOscTitle,
   isDefaultTerminalTitle,
@@ -351,7 +352,8 @@ describe('live-sessions parsers', () => {
     )
     assert.deepEqual(switched, {
       sessionId: '44444444-5555-6666-7777-888888888888',
-      stopped: false
+      stopped: false,
+      streamCount: 1
     })
 
     const stoppedOnly = parseAgyActiveConversationFromLog(
@@ -360,7 +362,7 @@ describe('live-sessions parsers', () => {
         'I1202 22:56:00.000 conversation_manager.go:1220] Stopping conversation stream'
       ].join('\n')
     )
-    assert.deepEqual(stoppedOnly, { sessionId: null, stopped: true })
+    assert.deepEqual(stoppedOnly, { sessionId: null, stopped: true, streamCount: 1 })
   })
 
   test('filters out detached daemon/tmux child agents and keeps only Orca PTY descendants', () => {
@@ -1194,5 +1196,168 @@ describe('worker runtime behavior', () => {
 
     assert.equal(testWorker.refusals.length, 0)
     await testWorker.deactivate()
+  })
+
+  test('self-heals tab stuck on another session annotation title and re-syncs when /resume increments streamCount', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'orca-self-heal-'))
+    try {
+      const agyDir = join(tmp, 'agy')
+      const annDir = join(agyDir, 'annotations')
+      mkdirSync(annDir, { recursive: true })
+      writeFileSync(join(annDir, '11111111-2222-3333-4444-555555555555.pbtxt'), 'title:"RPC Service"\n', 'utf8')
+      writeFileSync(join(annDir, '22222222-3333-4444-5555-666666666666.pbtxt'), 'title:"Verification Suite"\n', 'utf8')
+
+      const localTitles = collectAllLocalNamedSessionTitles({ homeDir: tmp, antigravityAppDataDir: agyDir })
+      assert.ok(localTitles.has('RPC Service'))
+      assert.ok(localTitles.has('Verification Suite'))
+
+      let tabTitle = 'RPC Service' // Wrongly stuck on sibling session's annotation title
+      let manualTitle = 'Pinned Ops Tab'
+      let streamCount = 1
+
+      const fakeCli: OrcaCliClient = {
+        async listTerminals(): Promise<TerminalSnapshot> {
+          return {
+            terminals: [
+              {
+                handle: 'term_stuck',
+                ptyId: 'repo::/ws@@stuck',
+                worktreeId: 'repo::/ws',
+                worktreePath: '/Users/demo/ws',
+                tabId: 'tab-stuck',
+                leafId: 'leaf-stuck',
+                title: tabTitle,
+                agentIdentity: 'antigravity'
+              },
+              {
+                handle: 'term_manual',
+                ptyId: 'repo::/ws@@manual',
+                worktreeId: 'repo::/ws',
+                worktreePath: '/Users/demo/ws',
+                tabId: 'tab-manual',
+                leafId: 'leaf-manual',
+                title: manualTitle,
+                agentIdentity: 'antigravity'
+              }
+            ],
+            visualLayouts: [
+              {
+                worktreeId: 'repo::/ws',
+                root: {
+                  type: 'group',
+                  tabs: [
+                    {
+                      tabId: 'tab-stuck',
+                      title: tabTitle,
+                      panes: { type: 'terminal', handle: 'term_stuck', tabId: 'tab-stuck', leafId: 'leaf-stuck' }
+                    },
+                    {
+                      tabId: 'tab-manual',
+                      title: manualTitle,
+                      panes: { type: 'terminal', handle: 'term_manual', tabId: 'tab-manual', leafId: 'leaf-manual' }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        async renameTab(handle, title) {
+          if (handle === 'term_stuck') tabTitle = title
+          if (handle === 'term_manual') manualTitle = title
+        },
+        async setPaneTitle() {},
+        invalidateCache() {}
+      }
+
+      const host = mockHost({
+        capabilities: ['agent:read', 'workspace:read', 'history:read', 'storage:own', 'settings:own'],
+        settings: {
+          enabled: true,
+          maxLength: 32,
+          respectManualTitle: true,
+          splitPaneMode: 'pane-only',
+          showStatusBarItem: false
+        },
+        results: {
+          // Orca history only has raw fallback prompt, NOT the .pbtxt title "RPC Service"
+          'agent.listSessions': { sessions: [], truncated: false }
+        }
+      })
+
+      let runtime: ReturnType<typeof worker.createWorkerRuntime> | null = null
+      const testWorker = await mountWorker(
+        {
+          default(orca) {
+            runtime = worker.createWorkerRuntime(orca, {
+              cli: fakeCli,
+              liveDiscoverer: {
+                async discover() {
+                  return [
+                    {
+                      pid: 10521,
+                      agent: 'antigravity',
+                      sessionId: '22222222-3333-4444-5555-666666666666',
+                      terminalHandle: 'term_stuck',
+                      paneKey: 'tab-stuck:leaf-stuck',
+                      tabId: 'tab-stuck',
+                      worktreeId: 'repo::/ws',
+                      source: 'lsof:agy-presence',
+                      streamCount
+                    },
+                    {
+                      pid: 10522,
+                      agent: 'antigravity',
+                      sessionId: '11111111-2222-3333-4444-555555555555',
+                      terminalHandle: 'term_manual',
+                      paneKey: 'tab-manual:leaf-manual',
+                      tabId: 'tab-manual',
+                      worktreeId: 'repo::/ws',
+                      source: 'lsof:agy-presence',
+                      streamCount: 1
+                    }
+                  ]
+                }
+              },
+              lookupOptions: { homeDir: tmp, antigravityAppDataDir: agyDir, sqliteQuery: async () => null },
+              startupDelayMs: -1,
+              pollIntervalMs: 0,
+              enableFileWatchers: false,
+              retryDelaysMs: []
+            })
+          },
+          deactivate() {
+            runtime?.cleanup()
+          }
+        },
+        {
+          host,
+          events: ['agent.status.changed', 'workspace.changed'],
+          commands: ['syncNow']
+        }
+      )
+
+      const r = runtime!
+
+      // 1. Tab stuck on sibling session's .pbtxt title ("RPC Service") heals to "Verification Suite";
+      // genuine manual tab ("Pinned Ops Tab") stays protected.
+      const res1 = await r.syncLiveBindings(false)
+      assert.equal(res1.updated, 1)
+      assert.equal(tabTitle, 'Verification Suite')
+      assert.equal(manualTitle, 'Pinned Ops Tab')
+
+      // 2. If tab title drifts back to another session's title and user runs /resume on the SAME session
+      // (streamCount increments 1 -> 2), syncLiveBindings re-runs and restores "Verification Suite".
+      tabTitle = 'RPC Service'
+      streamCount = 2
+      const res2 = await r.syncLiveBindings(false)
+      assert.equal(res2.updated, 1)
+      assert.equal(tabTitle, 'Verification Suite')
+
+      assert.equal(testWorker.refusals.length, 0)
+      await testWorker.deactivate()
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })

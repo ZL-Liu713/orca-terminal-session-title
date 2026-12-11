@@ -19,6 +19,7 @@ import {
   type OrcaTerminalRecord
 } from './orca-cli'
 import {
+  collectAllLocalNamedSessionTitles,
   extractCodexTerminalOscTitle,
   lookupLocalAutoTitles,
   lookupLocalSessionTitle,
@@ -277,7 +278,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
     sessionId: string | null | undefined,
     workspaceId: string | null,
     maxLength: number,
-    excludeSessionIds?: ReadonlySet<string>
+    excludeSessionIds?: ReadonlySet<string>,
+    allowUnboundRunningFallback = true
   ): Promise<ResolvedSessionTitle | null> {
     // 1. Prefer crisp local AI-generated or user-renamed session titles (AGY, Codex, Trae, Claude).
     if (sessionId) {
@@ -302,7 +304,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
         match = sessions.find((s) => s.sessionId === sessionId)
       }
 
-      if (!match && !sessionId) {
+      if (!match && !sessionId && allowUnboundRunningFallback) {
         const normalizedAgent = (agent ?? '').toLowerCase()
         const running = sessions.filter(
           (s) =>
@@ -424,11 +426,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
     if (!current || current === nextTitle || !respectManualTitle) {
       return false
     }
-    // Check if the existing tab title matches a known session title or this session's native first user prompt
+    // Check if the existing tab title matches a known session title (from Orca history, plugin autoTitles,
+    // or local agent annotations/indexes) or this session's native first user prompt.
     const [knownSessionTitles, knownAutoTitles] = await Promise.all([
       collectKnownSessionTitles(workspaceId, maxLength),
       sessionId ? lookupAutoTitles(agent, sessionId) : Promise.resolve([])
     ])
+    const store = await ensureAutoTitles()
+    for (const storedTitle of Object.values(store)) {
+      if (storedTitle) knownSessionTitles.add(storedTitle)
+    }
+    for (const localTitle of collectAllLocalNamedSessionTitles(deps.lookupOptions, maxLength)) {
+      knownSessionTitles.add(localTitle)
+    }
     const opts: ShouldUpdateTitleOptions = { knownSessionTitles, knownAutoTitles, worktreePath }
     if (shouldUpdateTitle(currentTitle, lastAutoTitle, nextTitle, respectManualTitle, opts)) {
       return true
@@ -461,6 +471,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
       return { status: 'skipped', reason: 'in-flight', authoritative: false }
     }
 
+    let canonicalKey: string | null = null
     inFlight.add(dedupeKey)
     try {
       let snapshot = await cli.listTerminals(target.workspaceId)
@@ -478,6 +489,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
       if (!terminal) {
         return { status: 'skipped', reason: 'terminal-not-found', authoritative: false }
       }
+
+      // Guard against concurrent syncs for the exact same terminal arriving via different keys
+      // (e.g. `agent.status.changed` using `paneKey` racing with `syncLiveBindings` using `handle`).
+      canonicalKey = `terminal:${terminal.tabId}:${terminal.leafId}`
+      if (canonicalKey !== dedupeKey && inFlight.has(canonicalKey)) {
+        canonicalKey = null
+        return { status: 'skipped', reason: 'in-flight', authoritative: false }
+      }
+      inFlight.add(canonicalKey)
 
       let agent = target.agent ?? terminal.agentIdentity ?? null
       let sessionId = target.sessionId ?? null
@@ -512,9 +532,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
         }
       }
 
-      // Windows / non-lsof live /resume tracking for Antigravity via interactive cli-*.log stream history
+      // Windows / non-lsof live /resume tracking for Antigravity via interactive cli-*.log stream history.
+      // Never run this heuristic on macOS/Linux (where OS lsof/ps binding is authoritative) so booting tabs
+      // never steal another terminal's log during the brief startup window before presence/*.lock opens.
       const normalizedAgent = (agent ?? '').toLowerCase()
-      if (!hasOsLiveBinding && normalizedAgent === 'antigravity') {
+      if (!isPosixLiveDiscovery && !hasOsLiveBinding && normalizedAgent === 'antigravity') {
         const logs = preloadedAgyLogs ?? scanAgyLogs()
         const usedLogs = claimedAgyLogs ?? new Set<string>()
         if (sessionId) {
@@ -557,12 +579,23 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
       }
 
       if (!resolved) {
+        // Prevent unbound startup terminals from stealing another terminal's running session title
+        // when multiple terminals of the same agent coexist in the same workspace.
+        const sameAgentTerminals = snapshot.terminals.filter(
+          (t) =>
+            (!terminal.worktreeId || t.worktreeId === terminal.worktreeId) &&
+            (!normalizedAgent || (t.agentIdentity ?? '').toLowerCase() === normalizedAgent)
+        ).length
+        const allowUnboundFallback =
+          sameAgentTerminals <= 1 &&
+          !['antigravity', 'codex', 'claude', 'trae'].includes(normalizedAgent)
         resolved = await resolveSessionTitle(
           agent,
           sessionId,
           target.workspaceId ?? terminal.worktreeId ?? null,
           settings.maxLength,
-          excludeSessionIds
+          excludeSessionIds,
+          allowUnboundFallback
         )
       }
       if (!resolved) {
@@ -661,6 +694,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
       return { status: 'skipped', reason: 'error', authoritative: false }
     } finally {
       inFlight.delete(dedupeKey)
+      if (canonicalKey) inFlight.delete(canonicalKey)
     }
   }
 
@@ -708,7 +742,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDependencie
         activeKeys.add(key)
 
         const resolved = await resolveSessionTitle(b.agent, b.sessionId, b.worktreeId, settings.maxLength)
-        const signature = `${b.sessionId}::${resolved?.title ?? ''}`
+        const signature = `${b.sessionId}::${b.streamCount ?? 0}::${resolved?.title ?? ''}`
 
         if (!force && lastLiveSignatures.get(key) === signature) {
           continue
@@ -984,7 +1018,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
   const runtime = createWorkerRuntime(orca)
   activeCleanup = runtime.cleanup
-  orca.log('Terminal Session Title plugin activated (v1.0.3 live-sync)')
+  orca.log('Terminal Session Title plugin activated (v1.0.4 live-sync)')
 }
 
 export function deactivate(): void {

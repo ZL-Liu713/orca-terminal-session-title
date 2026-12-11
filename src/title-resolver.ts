@@ -836,3 +836,94 @@ export async function lookupLocalAutoTitles(
 
   return Array.from(found)
 }
+
+/**
+ * Checks whether a tab's current title matches any known local Antigravity/Codex/Trae session title
+ * (e.g. from `annotations/*.pbtxt` or `session_index.jsonl`), so a tab carrying another session's
+ * title after a `/resume` or earlier mismatch is recognized as session-managed rather than manual.
+ */
+export function collectAllLocalNamedSessionTitles(
+  options: LocalLookupOptions = {},
+  maxLength = 32
+): Set<string> {
+  const home = options.homeDir ?? homedir()
+  const titles = new Set<string>()
+  const add = (raw: string | null | undefined) => {
+    if (!raw) return
+    const trimmed = raw.trim()
+    if (trimmed) titles.add(trimmed)
+    const clean = sanitizeTitle(trimmed, maxLength)
+    if (clean) titles.add(clean)
+  }
+
+  // 1. Antigravity annotations/*.pbtxt (fast small files, typically < 100 bytes each)
+  const agyDirs = [
+    options.antigravityAppDataDir,
+    process.env.ANTIGRAVITY_APP_DATA_DIR,
+    join(home, '.gemini', 'antigravity-cli')
+  ].filter((value, index, arr): value is string => Boolean(value) && arr.indexOf(value) === index)
+
+  for (const dir of agyDirs) {
+    const annDir = join(dir, 'annotations')
+    if (!existsSync(annDir)) continue
+    try {
+      for (const file of readdirSync(annDir)) {
+        if (!file.endsWith('.pbtxt')) continue
+        try {
+          add(parsePbtxtTitle(readFileSync(join(annDir, file), 'utf8')))
+        } catch {
+          // Ignore unreadable annotation file
+        }
+      }
+    } catch {
+      // Ignore unreadable annotations directory
+    }
+  }
+
+  // 2. Codex & Trae session_index.jsonl
+  const indexPaths: string[] = [join(home, '.codex', 'session_index.jsonl'), join(home, '.trae', 'cli', 'session_index.jsonl')]
+  if (options.codexHomeDir) indexPaths.push(join(options.codexHomeDir, 'session_index.jsonl'))
+  if (process.env.CODEX_HOME) indexPaths.push(join(process.env.CODEX_HOME, 'session_index.jsonl'))
+  const userDataCandidates = [
+    options.orcaUserDataDir,
+    process.env.ORCA_USER_DATA_PATH,
+    join(home, 'Library', 'Application Support', 'orca'),
+    join(home, '.config', 'orca')
+  ].filter((value, index, arr): value is string => Boolean(value) && arr.indexOf(value) === index)
+
+  for (const dataDir of userDataCandidates) {
+    const accountsDir = join(dataDir, 'codex-accounts')
+    if (!existsSync(accountsDir)) continue
+    try {
+      for (const account of readdirSync(accountsDir)) {
+        indexPaths.push(join(accountsDir, account, 'home', 'session_index.jsonl'))
+      }
+    } catch {
+      // Ignore unreadable accounts dir
+    }
+  }
+
+  const seenPaths = new Set<string>()
+  for (const idxPath of indexPaths) {
+    if (seenPaths.has(idxPath) || !existsSync(idxPath)) continue
+    seenPaths.add(idxPath)
+    try {
+      const raw = readFileSync(idxPath, 'utf8')
+      for (const line of raw.split(/\r?\n/)) {
+        if (!line.trim()) continue
+        try {
+          const entry = JSON.parse(line) as Record<string, unknown>
+          if (typeof entry.thread_name === 'string') add(entry.thread_name)
+          if (typeof entry.title === 'string') add(entry.title)
+          if (typeof entry.name === 'string') add(entry.name)
+        } catch {
+          // Skip malformed JSONL line
+        }
+      }
+    } catch {
+      // Ignore unreadable index file
+    }
+  }
+
+  return titles
+}
