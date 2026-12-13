@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { accessSync, constants } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 
@@ -78,11 +79,12 @@ function isExecutable(filePath: string): boolean {
 export function resolveOrcaBinary(): string {
   const isWin = process.platform === 'win32'
   const isLinux = process.platform === 'linux'
+  const home = homedir()
   const exeName = isWin ? 'orca.exe' : isLinux ? 'orca-ide' : 'orca'
   const candidates = [
     process.env.ORCA_CLI_COMMAND,
-    process.env.ORCA_CLI_BIN_DIR ? join(process.env.ORCA_CLI_BIN_DIR, exeName) : undefined,
     process.env.ORCA_CLI_BIN_DIR ? join(process.env.ORCA_CLI_BIN_DIR, isWin ? 'orca.exe' : 'orca') : undefined,
+    process.env.ORCA_CLI_BIN_DIR ? join(process.env.ORCA_CLI_BIN_DIR, exeName) : undefined,
     ...(isWin
       ? [
           process.env.LOCALAPPDATA
@@ -92,8 +94,18 @@ export function resolveOrcaBinary(): string {
           join(process.cwd(), 'resources', 'bin', 'orca.exe')
         ]
       : isLinux
-        ? ['/usr/local/bin/orca-ide', '/usr/bin/orca-ide']
-        : ['/Applications/Orca.app/Contents/Resources/bin/orca', '/usr/local/bin/orca', '/opt/homebrew/bin/orca'])
+        ? [
+            join(home, '.orca', 'cli', 'bin', 'orca'),
+            '/usr/local/bin/orca-ide',
+            '/usr/bin/orca-ide',
+            '/usr/local/bin/orca'
+          ]
+        : [
+            '/Applications/Orca.app/Contents/Resources/bin/orca',
+            join(home, '.orca', 'cli', 'bin', 'orca'),
+            '/usr/local/bin/orca',
+            '/opt/homebrew/bin/orca'
+          ])
   ].filter((v): v is string => Boolean(v))
 
   for (const candidate of candidates) {
@@ -180,20 +192,29 @@ export function findTerminalRecord(
   return null
 }
 
-export function createOrcaCliClient(binary = resolveOrcaBinary()): OrcaCliClient {
+export type OrcaCliClientOptions = {
+  environment?: string | null
+}
+
+export function createOrcaCliClient(
+  binary = resolveOrcaBinary(),
+  options: OrcaCliClientOptions = {}
+): OrcaCliClient {
   const cache = new Map<string, { expiresAt: number; snapshot: TerminalSnapshot }>()
+  const envPrefix = options.environment ? ['--environment', options.environment] : []
 
   async function runJson<T>(args: string[]): Promise<T> {
     const childEnv = { ...process.env }
     delete childEnv.ELECTRON_RUN_AS_NODE
-    const { stdout } = await execFileAsync(binary, args, {
+    const fullArgs = [...envPrefix, ...args]
+    const { stdout } = await execFileAsync(binary, fullArgs, {
       timeout: 8000,
       maxBuffer: 4 * 1024 * 1024,
       env: childEnv
     })
     const parsed = JSON.parse(stdout) as { ok?: boolean; result?: T; error?: { message?: string } }
     if (!parsed.ok || !parsed.result) {
-      throw new Error(parsed.error?.message ?? `orca ${args.join(' ')} returned ok=false`)
+      throw new Error(parsed.error?.message ?? `orca ${fullArgs.join(' ')} returned ok=false`)
     }
     return parsed.result
   }

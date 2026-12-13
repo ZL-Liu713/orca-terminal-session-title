@@ -18,8 +18,9 @@ Automatically keeps [Orca](https://www.onorca.dev) terminal tab and pane titles 
   - **All other Orca agents** (OpenCode, Cursor, Gemini, Qwen Code, Kimi, Copilot, Droid, Grok, Devin, Pi, Kiro, etc.): Automatically resolved via Orca's `agent.listSessions` (`history:read`).
 - **Real-time `/resume` & `/rename` sync (macOS, Linux & Windows)**:
   - Watches local session & title files (`fs.watch`) and updates tab titles within ~1–2s even without sending a new prompt.
-  - On **macOS & Linux**, binds each Orca PTY process directly to its open session handle (`ps` + `lsof`) and scopes strictly to descendants of Orca's PTY host so detached background daemons (e.g. external `tmux` sessions) never interfere with your Orca tabs.
+  - On **macOS & Linux**, binds each Orca PTY process directly to its open session handle (native `/proc` inspection on Linux with zero subprocess overhead; `ps` + `lsof` on macOS) and scopes strictly to descendants of Orca's PTY host so detached background daemons (e.g. external `tmux` sessions) never interfere with your Orca tabs.
   - On **Windows**, tracks live `/resume` switches from Antigravity's interactive `cli-*.log` stream history and Codex's live OSC terminal title, alongside Orca's native `agent.status.changed` and `workspace.changed` events.
+  - **Remote SSH / headless `orcad` hosts**: Includes a zero-dependency standalone sync daemon (`scripts/remote-sync.sh` + `src/remote-sync.ts`) for paired remote SSH servers where headless `orcad` does not expose a plugin host yet.
 - **Preserves manually renamed tabs**:
   - Tracks auto-applied titles across `tabId`, `ptyId`, and terminal handle in plugin storage. Any tab you rename by hand is never overwritten.
 - **Split-pane aware**:
@@ -40,6 +41,33 @@ Because this plugin runs a local `trusted-worker`, Orca will print the exact per
 ### Via Orca Desktop
 
 Open **Settings → Plugins**, install `ZL-Liu713/orca-terminal-session-title`, review permissions, and approve.
+
+### Remote SSH / Headless `orcad` Servers
+
+Current headless `orcad` runtimes on paired SSH servers do not run Orca's plugin worker host (`Plugin service is not available on this runtime`). To enable real-time `/rename` and `/resume` tab title sync on a remote Linux SSH server (requires Node.js `>= 22.6`, zero npm dependencies):
+
+```bash
+git clone https://github.com/ZL-Liu713/orca-terminal-session-title.git ~/.orca/terminal-session-title-app
+~/.orca/terminal-session-title-app/scripts/remote-sync.sh start
+```
+
+Useful commands on the remote server:
+
+```bash
+~/.orca/terminal-session-title-app/scripts/remote-sync.sh status   # Check daemon status
+~/.orca/terminal-session-title-app/scripts/remote-sync.sh logs     # View recent sync logs
+~/.orca/terminal-session-title-app/scripts/remote-sync.sh once     # Run a single sync sweep
+~/.orca/terminal-session-title-app/scripts/remote-sync.sh restart  # Restart daemon
+~/.orca/terminal-session-title-app/scripts/remote-sync.sh stop     # Stop daemon
+```
+
+To auto-start the daemon whenever you open an Orca terminal on that remote host (idempotent, skipped outside Orca):
+
+```bash
+if [ -n "${ORCA_TERMINAL_HANDLE:-}" ] && [ -x "$HOME/.orca/terminal-session-title-app/scripts/remote-sync.sh" ]; then
+  "$HOME/.orca/terminal-session-title-app/scripts/remote-sync.sh" start >/dev/null 2>&1 || true
+fi
+```
 
 ---
 

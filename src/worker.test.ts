@@ -8,6 +8,8 @@ import {
   isOrcaManagedTerminalProcess,
   parseAgyActiveConversationFromLog,
   parseAgyConversationHistoryFromLog,
+  parseLinuxFdInfoAccess,
+  parseLinuxProcEnv,
   parseLsofFilesByPid,
   parseOrcaEnvFromPsOutput,
   parseProcessTable,
@@ -30,6 +32,7 @@ import {
   sanitizeTitle,
   shouldUpdateTitle
 } from './title-resolver'
+import { createRemoteSyncRunner } from './remote-sync'
 import * as worker from './worker'
 
 describe('title-resolver utilities', () => {
@@ -426,6 +429,43 @@ describe('live-sessions parsers', () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
+  })
+
+  test('parses Linux /proc environ, cmdline, and fdinfo access flags cleanly', () => {
+    const environ = [
+      'PATH=/usr/local/bin:/usr/bin',
+      'ORCA_TERMINAL_HANDLE=term_linux_1',
+      'ORCA_PANE_KEY=tab-linux-1:leaf-linux-1',
+      'ORCA_TAB_ID=tab-linux-1',
+      'ORCA_WORKTREE_ID=repo-id::/home/dev/My Workspace',
+      ''
+    ].join('\0')
+    const cmdline = [
+      '/usr/local/bin/agy',
+      '--dangerously-skip-permissions',
+      '--conversation=11111111-2222-3333-4444-555555555555'
+    ].join('\0')
+
+    const parsed = parseLinuxProcEnv(environ, cmdline)
+    assert.deepEqual(parsed, {
+      terminalHandle: 'term_linux_1',
+      paneKey: 'tab-linux-1:leaf-linux-1',
+      tabId: 'tab-linux-1',
+      worktreeId: 'repo-id::/home/dev/My Workspace',
+      cliConversationId: '11111111-2222-3333-4444-555555555555'
+    })
+
+    const spacedFlagCmdline = ['agy', '--conversation', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'].join('\0')
+    assert.equal(
+      parseLinuxProcEnv('ORCA_TERMINAL_HANDLE=term_linux_2\0', spacedFlagCmdline)?.cliConversationId,
+      'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+    )
+    assert.equal(parseLinuxProcEnv('HOME=/home/dev\0SHELL=/bin/bash\0', 'bash\0'), null)
+
+    assert.equal(parseLinuxFdInfoAccess('pos:\t0\nflags:\t0100000\nmnt_id:\t42\n'), 'r')
+    assert.equal(parseLinuxFdInfoAccess('pos:\t128\nflags:\t0102001\nmnt_id:\t42\n'), 'w')
+    assert.equal(parseLinuxFdInfoAccess('pos:\t64\nflags:\t02000002\nmnt_id:\t42\n'), 'u')
+    assert.equal(parseLinuxFdInfoAccess('pos:\t0\n'), '')
   })
 })
 
@@ -1356,6 +1396,208 @@ describe('worker runtime behavior', () => {
 
       assert.equal(testWorker.refusals.length, 0)
       await testWorker.deactivate()
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('remote-sync standalone daemon', () => {
+  test('syncs initial title, tracks /rename updates, persists auto-titles across restarts, and protects manual tabs', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'orca-remote-sync-test-'))
+    const agyDir = join(tmp, '.gemini', 'antigravity-cli')
+    const annDir = join(agyDir, 'annotations')
+    mkdirSync(annDir, { recursive: true })
+    const stateFile = join(tmp, 'state', 'auto-titles.json')
+
+    const sessMain = '11111111-2222-3333-4444-555555555555'
+    const sessManual = '22222222-3333-4444-5555-666666666666'
+    const sessSplit = '33333333-4444-5555-6666-777777777777'
+
+    writeFileSync(join(annDir, `${sessMain}.pbtxt`), 'title: "Knowledge Base Sync"\n')
+    writeFileSync(join(annDir, `${sessManual}.pbtxt`), 'title: "Ignored Manual Session"\n')
+    writeFileSync(join(annDir, `${sessSplit}.pbtxt`), 'title: "Split Pane Worker"\n')
+
+    let mainTabTitle = 'Terminal'
+    let manualTabTitle = 'Pinned Remote Ops'
+    let splitPaneTitle = 'Terminal'
+    const renameCalls: Array<{ handle: string; title: string }> = []
+    const paneCalls: Array<{ handle: string; title: string }> = []
+
+    const cli: OrcaCliClient = {
+      async listTerminals(): Promise<TerminalSnapshot> {
+        return {
+          terminals: [
+            {
+              handle: 'term_remote_main',
+              ptyId: 'pty_remote_main',
+              worktreeId: 'repo::/home/dev/project',
+              worktreePath: '/home/dev/project',
+              tabId: 'tab-remote-main',
+              leafId: 'leaf-remote-main',
+              title: mainTabTitle,
+              agentIdentity: 'antigravity'
+            },
+            {
+              handle: 'term_remote_manual',
+              ptyId: 'pty_remote_manual',
+              worktreeId: 'repo::/home/dev/project',
+              worktreePath: '/home/dev/project',
+              tabId: 'tab-remote-manual',
+              leafId: 'leaf-remote-manual',
+              title: manualTabTitle,
+              agentIdentity: 'antigravity'
+            },
+            {
+              handle: 'term_remote_split_a',
+              ptyId: 'pty_remote_split_a',
+              worktreeId: 'repo::/home/dev/project',
+              worktreePath: '/home/dev/project',
+              tabId: 'tab-remote-split',
+              leafId: 'leaf-remote-split-a',
+              title: 'Split Tab',
+              paneTitle: splitPaneTitle,
+              agentIdentity: 'antigravity'
+            }
+          ],
+          visualLayouts: [
+            {
+              worktreeId: 'repo::/home/dev/project',
+              root: {
+                type: 'group',
+                tabs: [
+                  {
+                    tabId: 'tab-remote-main',
+                    // Simulates headless orcad where visualLayouts tab.title stays "Terminal"
+                    // while terminal.title holds the real/renamed title.
+                    title: 'Terminal',
+                    panes: { type: 'terminal', handle: 'term_remote_main', leafId: 'leaf-remote-main', title: mainTabTitle }
+                  },
+                  {
+                    tabId: 'tab-remote-manual',
+                    title: 'Terminal',
+                    panes: { type: 'terminal', handle: 'term_remote_manual', leafId: 'leaf-remote-manual', title: manualTabTitle }
+                  },
+                  {
+                    tabId: 'tab-remote-split',
+                    title: 'Split Tab',
+                    panes: {
+                      type: 'split',
+                      first: { type: 'terminal', handle: 'term_remote_split_a', leafId: 'leaf-remote-split-a', paneTitle: splitPaneTitle },
+                      second: { type: 'terminal', handle: 'term_remote_split_b', leafId: 'leaf-remote-split-b', paneTitle: 'Shell' }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      async renameTab(handle, title) {
+        renameCalls.push({ handle, title })
+        if (handle === 'term_remote_main') mainTabTitle = title
+        if (handle === 'term_remote_manual') manualTabTitle = title
+      },
+      async setPaneTitle(handle, title) {
+        paneCalls.push({ handle, title })
+        if (handle === 'term_remote_split_a') splitPaneTitle = title
+      },
+      invalidateCache() {}
+    }
+
+    const liveDiscoverer = {
+      async discover(): Promise<LiveSessionBinding[]> {
+        return [
+          {
+            pid: 5001,
+            agent: 'antigravity',
+            sessionId: sessMain,
+            terminalHandle: 'term_remote_main',
+            paneKey: 'tab-remote-main:leaf-remote-main',
+            tabId: 'tab-remote-main',
+            worktreeId: 'repo::/home/dev/project',
+            source: 'lsof:agy-presence',
+            streamCount: 1
+          },
+          {
+            pid: 5002,
+            agent: 'antigravity',
+            sessionId: sessManual,
+            terminalHandle: 'term_remote_manual',
+            paneKey: 'tab-remote-manual:leaf-remote-manual',
+            tabId: 'tab-remote-manual',
+            worktreeId: 'repo::/home/dev/project',
+            source: 'lsof:agy-presence',
+            streamCount: 1
+          },
+          {
+            pid: 5003,
+            agent: 'antigravity',
+            sessionId: sessSplit,
+            terminalHandle: 'term_remote_split_a',
+            paneKey: 'tab-remote-split:leaf-remote-split-a',
+            tabId: 'tab-remote-split',
+            worktreeId: 'repo::/home/dev/project',
+            source: 'lsof:agy-presence',
+            streamCount: 1
+          }
+        ]
+      }
+    }
+
+    try {
+      const runner1 = createRemoteSyncRunner({
+        cli,
+        liveDiscoverer,
+        stateFile,
+        lookupOptions: { homeDir: tmp, antigravityAppDataDir: agyDir, sqliteQuery: async () => null },
+        pollIntervalMs: 0,
+        enableFileWatchers: false,
+        log: () => {}
+      })
+
+      // 1. Initial sync renames single-pane tab + split pane, leaves manual tab untouched
+      const r1 = await runner1.syncOnce(true)
+      assert.equal(r1.updated, 2)
+      assert.equal(mainTabTitle, 'Knowledge Base Sync')
+      assert.equal(splitPaneTitle, 'Split Pane Worker')
+      assert.equal(manualTabTitle, 'Pinned Remote Ops')
+      runner1.stop()
+
+      // 2. Simulate daemon restart with NO title change: must be a clean 0-update no-op (no redundant rename)
+      const runnerIdle = createRemoteSyncRunner({
+        cli,
+        liveDiscoverer,
+        stateFile,
+        lookupOptions: { homeDir: tmp, antigravityAppDataDir: agyDir, sqliteQuery: async () => null },
+        pollIntervalMs: 0,
+        enableFileWatchers: false,
+        log: () => {}
+      })
+      const rIdle = await runnerIdle.syncOnce(true)
+      assert.equal(rIdle.updated, 0)
+      assert.equal(renameCalls.length, 1)
+      runnerIdle.stop()
+
+      // 3. Simulate daemon restart + /rename on main session; persisted stateFile lets runner2 update it
+      writeFileSync(join(annDir, `${sessMain}.pbtxt`), 'title: "KB Architecture v2"\n')
+      const runner2 = createRemoteSyncRunner({
+        cli,
+        liveDiscoverer,
+        stateFile,
+        lookupOptions: { homeDir: tmp, antigravityAppDataDir: agyDir, sqliteQuery: async () => null },
+        pollIntervalMs: 0,
+        enableFileWatchers: false,
+        log: () => {}
+      })
+
+      const r2 = await runner2.syncOnce(false)
+      assert.equal(r2.updated, 1)
+      assert.equal(mainTabTitle, 'KB Architecture v2')
+      assert.equal(manualTabTitle, 'Pinned Remote Ops')
+      assert.equal(renameCalls.length, 2)
+      assert.equal(paneCalls.length, 1)
+      runner2.stop()
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }

@@ -222,6 +222,26 @@ export function isDefaultTerminalTitle(
 }
 
 /**
+ * Picks the effective current tab title across Orca Desktop and headless `orcad`.
+ * On headless `orcad`, `visualLayouts` reports a synthetic placeholder `"Terminal"` for `tab.title`
+ * even after `orca terminal rename` updates `terminal.title`. Preferring a non-default `layoutTabTitle`
+ * preserves Desktop suffix stripping while falling back to `terminalTitle` prevents redundant renames
+ * and protects manual titles on headless servers.
+ */
+export function resolveEffectiveTabTitle(
+  layoutTabTitle: string | null | undefined,
+  terminalTitle: string | null | undefined,
+  worktreePath?: string | null
+): string | null {
+  const layoutTrimmed = layoutTabTitle?.trim() || null
+  const terminalTrimmed = terminalTitle?.trim() || null
+  if (layoutTrimmed && !isDefaultTerminalTitle(layoutTrimmed, worktreePath)) {
+    return layoutTrimmed
+  }
+  return terminalTrimmed ?? layoutTrimmed ?? null
+}
+
+/**
  * Extracts the active thread title from Codex's live OSC terminal title format ("<thread title> | <folder>").
  */
 export function extractCodexTerminalOscTitle(
@@ -309,6 +329,31 @@ export function parsePbtxtTitle(content: string): string | null {
   return decoded || null
 }
 
+async function queryWithNodeSqlite(dbPath: string, sql: string): Promise<string | null> {
+  try {
+    const mod = (await import('node:sqlite')) as {
+      DatabaseSync?: new (path: string, opts?: { readOnly?: boolean }) => {
+        prepare(query: string): { get(): Record<string, unknown> | undefined }
+        close(): void
+      }
+    }
+    if (!mod.DatabaseSync) return null
+    const db = new mod.DatabaseSync(dbPath, { readOnly: true })
+    try {
+      const row = db.prepare(sql).get()
+      if (!row || typeof row !== 'object') return null
+      for (const value of Object.values(row)) {
+        if (typeof value === 'string' && value.trim()) return value.trim()
+      }
+      return null
+    } finally {
+      db.close()
+    }
+  } catch {
+    return null
+  }
+}
+
 async function defaultSqliteQuery(dbPath: string, sql: string): Promise<string | null> {
   if (!existsSync(dbPath)) return null
   try {
@@ -320,7 +365,8 @@ async function defaultSqliteQuery(dbPath: string, sql: string): Promise<string |
     const firstLine = stdout.split(/\r?\n/).map((line) => line.trim()).find(Boolean)
     return firstLine ?? null
   } catch {
-    return null
+    // Minimal Linux containers often lack the `sqlite3` CLI; fall back to Node's built-in `node:sqlite`.
+    return queryWithNodeSqlite(dbPath, sql)
   }
 }
 
@@ -516,8 +562,10 @@ async function lookupCodexTitle(
   const userDataCandidates = [
     orcaUserDataDir,
     process.env.ORCA_USER_DATA_PATH,
+    process.env.ORCA_USER_DATA,
     process.env.APPDATA ? join(process.env.APPDATA, 'orca') : undefined,
     join(home, 'Library', 'Application Support', 'orca'),
+    join(home, '.orca'),
     join(home, '.config', 'orca')
   ].filter((value, index, arr): value is string => Boolean(value) && arr.indexOf(value) === index)
 
@@ -742,7 +790,9 @@ export async function lookupLocalAutoTitles(
     const userDataCandidates = [
       options.orcaUserDataDir,
       process.env.ORCA_USER_DATA_PATH,
+      process.env.ORCA_USER_DATA,
       join(home, 'Library', 'Application Support', 'orca'),
+      join(home, '.orca'),
       join(home, '.config', 'orca')
     ].filter((value, index, arr): value is string => Boolean(value) && arr.indexOf(value) === index)
 
@@ -887,7 +937,9 @@ export function collectAllLocalNamedSessionTitles(
   const userDataCandidates = [
     options.orcaUserDataDir,
     process.env.ORCA_USER_DATA_PATH,
+    process.env.ORCA_USER_DATA,
     join(home, 'Library', 'Application Support', 'orca'),
+    join(home, '.orca'),
     join(home, '.config', 'orca')
   ].filter((value, index, arr): value is string => Boolean(value) && arr.indexOf(value) === index)
 

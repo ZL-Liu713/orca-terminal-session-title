@@ -1,5 +1,16 @@
 import { execFile } from 'node:child_process'
-import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  readSync,
+  statSync
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -524,6 +535,126 @@ export function isOrcaManagedTerminalProcess(pid: number, table: ReadonlyMap<num
   return false
 }
 
+/**
+ * Parses Linux `/proc/<pid>/environ` and `/proc/<pid>/cmdline` buffers (NUL-delimited) into
+ * Orca terminal identity env vars without invoking `ps eww`.
+ */
+export function parseLinuxProcEnv(
+  environRaw: string,
+  cmdlineRaw = ''
+): PidEnvInfo | null {
+  const vars = new Map<string, string>()
+  for (const item of environRaw.split('\0')) {
+    const eq = item.indexOf('=')
+    if (eq <= 0) continue
+    const key = item.slice(0, eq)
+    if (key.startsWith('ORCA_')) {
+      vars.set(key, item.slice(eq + 1))
+    }
+  }
+
+  const rawHandle = vars.get('ORCA_TERMINAL_HANDLE')?.trim() ?? ''
+  const terminalHandle = rawHandle.startsWith('term_') ? rawHandle : null
+  const paneKey = (vars.get('ORCA_PANE_KEY') ?? vars.get('ORCA_AGENT_PANE'))?.trim() || null
+  const tabId = vars.get('ORCA_TAB_ID')?.trim() || null
+  const worktreeId = vars.get('ORCA_WORKTREE_ID')?.trim() || null
+
+  let cliConversationId: string | null = null
+  const args = cmdlineRaw.split('\0').filter(Boolean)
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === '--conversation' && i + 1 < args.length) {
+      const m = UUID_RE.exec(args[i + 1])
+      if (m) cliConversationId = m[1]
+    } else if (arg.startsWith('--conversation=')) {
+      const m = UUID_RE.exec(arg.slice('--conversation='.length))
+      if (m) cliConversationId = m[1]
+    }
+  }
+
+  if (!terminalHandle && !paneKey && !tabId) return null
+  return { terminalHandle, paneKey, tabId, worktreeId, cliConversationId }
+}
+
+/**
+ * Extracts `r` / `w` / `u` access mode from Linux `/proc/<pid>/fdinfo/<fd>` octal `flags:` line.
+ */
+export function parseLinuxFdInfoAccess(fdInfoText: string): string {
+  const m = /^flags:\s*0*([0-7]+)/m.exec(fdInfoText)
+  if (!m) return ''
+  const flags = Number.parseInt(m[1], 8)
+  if (!Number.isFinite(flags)) return ''
+  const acc = flags & 3
+  if (acc === 1) return 'w'
+  if (acc === 2) return 'u'
+  return 'r'
+}
+
+function readLinuxProcEnv(pid: number): PidEnvInfo | null | undefined {
+  try {
+    const environRaw = readFileSync(`/proc/${pid}/environ`, 'utf8')
+    let cmdlineRaw = ''
+    try {
+      cmdlineRaw = readFileSync(`/proc/${pid}/cmdline`, 'utf8')
+    } catch {
+      // Optional cmdline
+    }
+    return parseLinuxProcEnv(environRaw, cmdlineRaw)
+  } catch {
+    return undefined
+  }
+}
+
+function readLinuxProcOpenFiles(pids: readonly number[]): Map<number, LsofOpenFile[]> | null {
+  if (!existsSync('/proc')) return null
+  const byPid = new Map<number, LsofOpenFile[]>()
+  for (const pid of pids) {
+    const fdDir = `/proc/${pid}/fd`
+    let fds: string[]
+    try {
+      fds = readdirSync(fdDir)
+    } catch {
+      continue
+    }
+    const entries: LsofOpenFile[] = []
+    for (const fd of fds) {
+      let target: string
+      try {
+        target = readlinkSync(`${fdDir}/${fd}`)
+      } catch {
+        continue
+      }
+      if (!target.startsWith('/')) continue
+      // Keep only paths that could possibly match session locks, DBs, logs, or transcripts
+      if (
+        !target.includes('/antigravity-cli/') &&
+        !target.includes('/.codex/') &&
+        !target.includes('/codex-accounts/') &&
+        !target.includes('/.claude/projects/') &&
+        !target.includes('/.trae/cli/')
+      ) {
+        continue
+      }
+      let access = ''
+      try {
+        access = parseLinuxFdInfoAccess(readFileSync(`/proc/${pid}/fdinfo/${fd}`, 'utf8'))
+      } catch {
+        try {
+          const mode = lstatSync(`${fdDir}/${fd}`).mode & 0o600
+          access = mode === 0o600 ? 'u' : mode === 0o200 ? 'w' : 'r'
+        } catch {
+          access = ''
+        }
+      }
+      entries.push({ path: target, access })
+    }
+    if (entries.length > 0) {
+      byPid.set(pid, entries)
+    }
+  }
+  return byPid
+}
+
 export type LiveSessionDiscoverer = {
   discover(): Promise<LiveSessionBinding[]>
 }
@@ -572,18 +703,33 @@ export function createLiveSessionDiscoverer(): LiveSessionDiscoverer {
       // 2. Resolve Orca terminal env vars ONLY for newly seen PIDs
       const uncachedPids = Array.from(agentByPid.keys()).filter((pid) => !pidEnvCache.has(pid))
       if (uncachedPids.length > 0) {
-        try {
-          const { stdout } = await execFileAsync(
-            'ps',
-            ['eww', '-p', uncachedPids.join(','), '-o', 'pid=,command='],
-            { timeout: 3000, maxBuffer: 8 * 1024 * 1024 }
-          )
-          const parsed = parseOrcaEnvFromPsOutput(stdout)
+        const remainingForPs: number[] = []
+        if (process.platform === 'linux') {
           for (const pid of uncachedPids) {
-            pidEnvCache.set(pid, parsed.get(pid) ?? null)
+            const fromProc = readLinuxProcEnv(pid)
+            if (fromProc !== undefined) {
+              pidEnvCache.set(pid, fromProc)
+            } else {
+              remainingForPs.push(pid)
+            }
           }
-        } catch {
-          // Do not cache transient ps failure
+        } else {
+          remainingForPs.push(...uncachedPids)
+        }
+        if (remainingForPs.length > 0) {
+          try {
+            const { stdout } = await execFileAsync(
+              'ps',
+              ['eww', '-p', remainingForPs.join(','), '-o', 'pid=,command='],
+              { timeout: 3000, maxBuffer: 8 * 1024 * 1024 }
+            )
+            const parsed = parseOrcaEnvFromPsOutput(stdout)
+            for (const pid of remainingForPs) {
+              pidEnvCache.set(pid, parsed.get(pid) ?? null)
+            }
+          } catch {
+            // Do not cache transient ps failure
+          }
         }
       }
 
@@ -596,26 +742,31 @@ export function createLiveSessionDiscoverer(): LiveSessionDiscoverer {
       }
       if (orcaPids.length === 0) return []
 
-      // 4. Inspect open session & log files for ONLY those Orca-hosted agent PIDs (~20-60ms)
-      let lsofOut = ''
-      try {
-        const res = await execFileAsync(
-          'lsof',
-          ['-n', '-P', '-a', '-p', orcaPids.join(','), '-F', 'pfan'],
-          { timeout: 4000, maxBuffer: 4 * 1024 * 1024 }
-        )
-        lsofOut = res.stdout
-      } catch (err) {
-        // lsof exits 1 if one PID exited mid-scan, while still outputting valid stdout for remaining PIDs
-        const maybeStdout = (err as { stdout?: unknown })?.stdout
-        if (typeof maybeStdout === 'string' && maybeStdout.length > 0) {
-          lsofOut = maybeStdout
-        } else {
-          return []
-        }
-      }
+      // 4. Inspect open session & log files for ONLY those Orca-hosted agent PIDs.
+      // On Linux, read /proc/<pid>/fd directly (zero external binaries, works without `lsof`).
+      let filesByPid: Map<number, LsofOpenFile[]> | null =
+        process.platform === 'linux' ? readLinuxProcOpenFiles(orcaPids) : null
 
-      const filesByPid = parseLsofFilesByPid(lsofOut)
+      if (!filesByPid) {
+        let lsofOut = ''
+        try {
+          const res = await execFileAsync(
+            'lsof',
+            ['-n', '-P', '-a', '-p', orcaPids.join(','), '-F', 'pfan'],
+            { timeout: 4000, maxBuffer: 4 * 1024 * 1024 }
+          )
+          lsofOut = res.stdout
+        } catch (err) {
+          // lsof exits 1 if one PID exited mid-scan, while still outputting valid stdout for remaining PIDs
+          const maybeStdout = (err as { stdout?: unknown })?.stdout
+          if (typeof maybeStdout === 'string' && maybeStdout.length > 0) {
+            lsofOut = maybeStdout
+          } else {
+            return []
+          }
+        }
+        filesByPid = parseLsofFilesByPid(lsofOut)
+      }
       const bestByTarget = new Map<string, { binding: LiveSessionBinding; mtime: number }>()
 
       // Pre-scan AGY write-mode cli-*.log writers and exclusive presence/*.lock owners across all live PIDs.
